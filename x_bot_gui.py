@@ -17,6 +17,7 @@ import glob
 import json
 import time
 import queue
+import atexit
 import shutil
 import threading
 import subprocess
@@ -43,6 +44,79 @@ try:
 except Exception:
     theme_helper = None
     HAS_THEME_HELPER = False
+
+FALLBACK_AI_ENGINES = [
+    "duckai", "talkai", "deepai", "venice",
+    "groq", "gemini", "chatgpt", "grok", "claude", "copilot",
+    "perplexity", "deepseek", "qwen", "mistral", "openrouter",
+    "ollama", "lmstudio", "chrome_builtin",
+]
+
+FALLBACK_AI_PROMPT_DEFS = [
+    {
+        "key": "ai_persona",
+        "label": "キャラ設定",
+        "color": "EDE9FE",
+        "default": "あなたはX(Twitter)で役立つ発信をする親しみやすく魅力的なユーザーです。",
+        "desc": "年齢層・立場・発信ジャンル・運用目的など、アカウントの人物像を設定します（空欄で省略可）",
+    },
+    {
+        "key": "ai_target_audience",
+        "label": "ターゲット層",
+        "color": "E0F2FE",
+        "default": "日々の暮らしや仕事を少し良くしたいと思っている20〜40代のユーザー。小さな悩みや気づきに共感しやすい層。",
+        "desc": "「誰に届けるか」の指定です。発信側の「キャラ設定」とは別に、読者の属性・悩み・興味関心をAIに伝えます（空欄で省略可）",
+    },
+    {
+        "key": "ai_post_goal",
+        "label": "投稿の目的",
+        "color": "ECFCCB",
+        "default": "読者の共感や「なるほど」を引き出し、いいね・保存・プロフィール閲覧やリプライにつなげること。",
+        "desc": "プロフィール画面への誘導、リンクのクリック、リプライの獲得など、読者に最終的にどう行動してほしいかの着地点です（空欄で省略可）",
+    },
+    {
+        "key": "ai_tone_rules",
+        "label": "口調・文体ルール",
+        "color": "FEF3C7",
+        "default": "一人称は使わず自然なです・ます調で、親しみやすく柔らかい文体にしてください。絵文字は文末に0〜1個まで、感嘆符（！）の連続は控えてください。",
+        "desc": "一人称・敬語/タメ口・絵文字や記号の癖など、文章のトーンと口調を指定します（空欄で省略可）",
+    },
+    {
+        "key": "ai_main_prompt",
+        "label": "プロンプト",
+        "color": "EFF6FF",
+        "default": "ターゲット層の悩みや関心に寄り添った、思わず共感や保存をしたくなる自然な日本語のXポストを作成してください。ハッシュタグや絵文字の多用は控えてください。",
+        "desc": "内容の作り方・文字数目安など具体的な作成指示を記述してください（改行を保持したままAIへ送信されます）",
+    },
+    {
+        "key": "ai_examples",
+        "label": "お手本サンプル",
+        "color": "FCE7F3",
+        "default": "例1: 朝のたった5分で今日やることを3つだけ書き出すようにしたら、1日の焦りが驚くほど減りました。全部完璧にやろうとしない方が案外うまくいきますよね✨\n例2: 「あとでやろう」はだいたい忘れるので、2分で終わることはその場で片付けるようにしています。小さなストレスが溜まらなくておすすめです。",
+        "desc": "このアカウントらしい理想の投稿例を2〜3個記述してください。AIがトーンと距離感の参考にします（空欄で省略可）",
+    },
+    {
+        "key": "ai_ng_rules",
+        "label": "NGルール",
+        "color": "FEE2E2",
+        "default": "・「素晴らしいですね！」「応援しています！」などの定型的なお世辞やAIっぽい表現は禁止\n・宣伝・営業・勧誘・過度なハッシュタグ（#）は禁止",
+        "desc": "禁止ワード・AIっぽい定型句の禁止・避ける話題など、アカウント別のNGルールを記述してください（空欄で省略可）",
+    },
+    {
+        "key": "ai_output_rules",
+        "label": "出力ルール",
+        "color": "ECFDF5",
+        "default": "※出力は投稿するメッセージ本文のみ（140文字以内）で返してください。挨拶や前置き（例：「了解しました」「投稿案:」）や引用符などの余計な注釈は一切含めないでください。",
+        "desc": "本文のみ出力・前置きや「」禁止・文字数上限などの最終整形ルールです（空欄で省略可）",
+    },
+]
+
+try:
+    import ai_post_engine
+    HAS_AI_ENGINE = True
+except Exception:
+    ai_post_engine = None
+    HAS_AI_ENGINE = False
 
 
 LEGACY_IGNORED_SHEETS = {"設定", "日常ツイート"}
@@ -203,6 +277,28 @@ def find_python_cli() -> str:
     return exe or "python"
 
 
+def _kill_pid_tree(pid: int) -> None:
+    if not pid or pid <= 0:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            import signal
+            os.kill(int(pid), signal.SIGTERM)
+        except Exception:
+            pass
+
+
 def kill_external_bots_on_windows() -> int:
     if sys.platform != "win32":
         return 0
@@ -213,7 +309,11 @@ def kill_external_bots_on_windows() -> int:
         "  (($_.Name -eq 'python.exe' -or $_.Name -eq 'pythonw.exe') -and $_.CommandLine -like '*auto_tweet_playwright.py*') "
         "}; "
         "foreach ($p in $procs) { "
-        "  try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; $cnt++ } catch {} "
+        "  try { "
+        "    & taskkill /PID $p.ProcessId /T /F 2>$null | Out-Null; "
+        "    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; "
+        "    $cnt++ "
+        "  } catch {} "
         "}; "
         "Write-Output $cnt"
     )
@@ -229,6 +329,84 @@ def kill_external_bots_on_windows() -> int:
         return int(out[-1]) if out and out[-1].isdigit() else 0
     except Exception:
         return 0
+
+
+def close_all_session_browsers(app_dir: str, sessions_root: str, spawned_procs: list | None = None) -> None:
+    """
+    アプリ終了時に AI専用固定ウィンドウ (_AI_DEDICATED_WINDOW) と
+    すべてのアカウント用ウィンドウ (browser_sessions/*) をプロセスツリーごと閉じて終了する。
+    （※ ユーザー個人の通常Chromeプロファイルには触れない）
+    """
+    ai_port = getattr(ai_post_engine, "AI_WINDOW_CDP_PORT", 9333) if HAS_AI_ENGINE else 9333
+    ai_prof = getattr(ai_post_engine, "AI_WINDOW_PROFILE_NAME", "_AI_DEDICATED_WINDOW") if HAS_AI_ENGINE else "_AI_DEDICATED_WINDOW"
+
+    if HAS_AI_ENGINE and hasattr(ai_post_engine, "close_fixed_ai_chrome_window"):
+        try:
+            ai_post_engine.close_fixed_ai_chrome_window(app_dir=app_dir, port=ai_port, kill_by_ps=False)
+        except Exception:
+            pass
+
+    for proc in list(spawned_procs or []):
+        try:
+            if proc is not None and proc.poll() is None:
+                _kill_pid_tree(proc.pid)
+                if proc.poll() is None:
+                    proc.terminate()
+        except Exception:
+            pass
+
+    if sessions_root and os.path.isdir(sessions_root):
+        norm_root = os.path.abspath(sessions_root)
+        if sys.platform == "win32":
+            patterns = [norm_root, ai_prof, f"--remote-debugging-port={int(ai_port)}"]
+            try:
+                import ctypes
+                buf = ctypes.create_unicode_buffer(1024)
+                if ctypes.windll.kernel32.GetShortPathNameW(norm_root, buf, 1024) and buf.value:
+                    if buf.value not in patterns:
+                        patterns.append(buf.value)
+            except Exception:
+                pass
+            parent_and_dir = os.path.join(os.path.basename(os.path.dirname(norm_root)), os.path.basename(norm_root))
+            if parent_and_dir and parent_and_dir not in patterns:
+                patterns.append(parent_and_dir)
+
+            cond_parts = [f"$_.CommandLine -like '*{pat.replace(chr(39), chr(39) * 2)}*'" for pat in patterns if pat]
+            cond_expr = " -or ".join(cond_parts)
+            ps_script = (
+                "$procs = Get-CimInstance Win32_Process | Where-Object { "
+                "  ($_.Name -eq 'chrome.exe' -or $_.Name -eq 'msedge.exe' -or $_.Name -eq 'chromium.exe' -or $_.Name -eq 'chrome_launcher.exe' -or $_.Name -eq 'chrome-headless-shell.exe') -and "
+                f"  ({cond_expr}) "
+                "}; "
+                "foreach ($p in $procs) { "
+                "  try { "
+                "    & taskkill /PID $p.ProcessId /T /F 2>$null | Out-Null; "
+                "    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue "
+                "  } catch {} "
+                "}"
+            )
+            try:
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                pass
+
+        for entry in os.listdir(norm_root):
+            pdir = os.path.join(norm_root, entry)
+            if not os.path.isdir(pdir):
+                continue
+            for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
+                lp = os.path.join(pdir, lock_name)
+                if os.path.exists(lp) or os.path.islink(lp):
+                    try:
+                        os.remove(lp)
+                    except Exception:
+                        pass
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -368,12 +546,28 @@ class XBotControlPanel:
             os.makedirs(d, exist_ok=True)
 
         self.bot_proc: subprocess.Popen | None = None
+        self._spawned_chrome_procs: list[subprocess.Popen] = []
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.external_running = False
         self._preview_photo_ref = None
         self._img_preview_ref = None
         self._theme_tweets_cache: list[dict] = []
         self._selected_post_index: int | None = None
+        self._is_current_ai_sheet: bool = False
+
+        self._closing = threading.Event()
+        self._exit_cleaned = False
+        self._dash_req_id = 0
+        self._dash_lock = threading.Lock()
+        self._status_snapshot_lock = threading.Lock()
+        self._latest_status_snapshot: dict | None = None
+        self._last_badge_state: tuple | None = None
+        self._last_ai_badge_state: bool | None = None
+        self._last_active_task_txt: str = ""
+        self._last_ai_alive: bool = False
+        self._bot_status_mtime: float = -1.0
+        self._bot_status_cache: dict = {}
+        self._dirty_tabs: set[str] = {"themes", "profiles", "accounts", "images", "logs"}
 
         self.root.title("X Auto Tweet Bot コントロールパネル (統合GUI)")
         self.root.geometry("1160x780")
@@ -383,11 +577,14 @@ class XBotControlPanel:
         self._setup_styles()
         self._build_ui()
 
-        self.refresh_all_views()
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
+        threading.Thread(target=self._status_poll_worker, daemon=True).start()
 
+        self.root.after(20, self._initial_async_load)
         self.root.after(150, self._poll_log_queue)
-        self.root.after(1500, self._poll_bot_status)
+        self.root.after(350, self._poll_bot_status)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        atexit.register(self._atexit_cleanup)
 
     def _setup_styles(self):
         style = ttk.Style()
@@ -454,6 +651,17 @@ class XBotControlPanel:
         )
         self.status_badge.pack(side=tk.LEFT)
 
+        self.ai_win_badge = tk.Label(
+            info_row,
+            text="🤖 AI窓: 待機中",
+            font=("Yu Gothic UI", 8, "bold"),
+            fg="#ddd6fe",
+            bg="#312e81",
+            padx=8,
+            pady=2,
+        )
+        self.ai_win_badge.pack(side=tk.LEFT, padx=(6, 0))
+
         self.active_task_lbl = tk.Label(
             info_row,
             text="",
@@ -507,6 +715,20 @@ class XBotControlPanel:
 
         tk.Button(
             btn_bar,
+            text="🤖 AI専用固定窓",
+            command=self.launch_ai_fixed_window,
+            font=("Yu Gothic UI", 9, "bold"),
+            bg="#6d28d9",
+            fg="#f5f3ff",
+            activebackground="#7c3aed",
+            relief=tk.FLAT,
+            padx=10,
+            pady=6,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            btn_bar,
             text="📁 フォルダ",
             command=lambda: self.open_path(self.app_dir),
             font=("Yu Gothic UI", 9, "bold"),
@@ -556,15 +778,57 @@ class XBotControlPanel:
         self._build_images_tab()
         self._build_logs_tab()
 
-    def refresh_all_views(self):
-        self.refresh_profiles()
-        self.refresh_accounts()
-        self.refresh_excel_files()
+    def _initial_async_load(self):
         self.refresh_dashboard()
-        self.refresh_theme_account_list()
-        self.refresh_image_folders()
-        self.refresh_log_file_list()
-        self.refresh_screenshot_accounts()
+
+    def _get_tab_key(self, tab_widget) -> str:
+        mapping = {
+            str(self.tab_dashboard): "dashboard",
+            str(self.tab_themes): "themes",
+            str(self.tab_profiles): "profiles",
+            str(self.tab_accounts): "accounts",
+            str(self.tab_images): "images",
+            str(self.tab_logs): "logs",
+        }
+        return mapping.get(str(tab_widget), "")
+
+    def _refresh_tab_by_key(self, key: str):
+        self._dirty_tabs.discard(key)
+        if key == "dashboard":
+            self.refresh_dashboard()
+        elif key == "themes":
+            self.refresh_theme_account_list()
+        elif key == "profiles":
+            self.refresh_profiles()
+        elif key == "accounts":
+            self.refresh_accounts()
+            self.refresh_excel_files()
+        elif key == "images":
+            self.refresh_image_folders()
+        elif key == "logs":
+            self.refresh_log_file_list()
+            self.refresh_screenshot_accounts()
+
+    def _on_notebook_tab_changed(self, _event=None):
+        try:
+            cur = self.notebook.select()
+        except Exception:
+            return
+        key = self._get_tab_key(cur)
+        if key and key in self._dirty_tabs:
+            self._refresh_tab_by_key(key)
+
+    def refresh_all_views(self):
+        self._dirty_tabs.update({"dashboard", "themes", "profiles", "accounts", "images", "logs"})
+        try:
+            cur_key = self._get_tab_key(self.notebook.select())
+        except Exception:
+            cur_key = "dashboard"
+        if cur_key:
+            self._refresh_tab_by_key(cur_key)
+        if cur_key != "dashboard":
+            self._dirty_tabs.discard("dashboard")
+            self.refresh_dashboard()
 
     # --------------------------------------------------
     # Tab 1: 稼働状況・テスト (Dashboard)
@@ -654,105 +918,332 @@ class XBotControlPanel:
                 return p
         return None
 
+    @staticmethod
+    def _row_cell(rows: list[tuple], r1: int, c1: int):
+        if r1 <= 0 or c1 <= 0 or r1 > len(rows):
+            return None
+        row = rows[r1 - 1]
+        if c1 > len(row):
+            return None
+        return row[c1 - 1]
+
+    def _read_excel_sheets_fast(self, excel_path: str, target_sheet: str | None = None, max_rows: int = 5000) -> dict[str, list[tuple]]:
+        result: dict[str, list[tuple]] = {}
+        if not HAS_OPENPYXL or not excel_path or not os.path.exists(excel_path):
+            return result
+        wb = None
+        try:
+            wb = openpyxl.load_workbook(excel_path, data_only=True, read_only=True)
+            names = [target_sheet] if (target_sheet and target_sheet in wb.sheetnames) else [
+                s for s in wb.sheetnames if s not in LEGACY_IGNORED_SHEETS
+            ]
+            for sname in names:
+                ws = wb[sname]
+                rows = list(ws.iter_rows(max_row=max_rows, values_only=True))
+                while rows and not any(v is not None and str(v).strip() != "" for v in rows[-1]):
+                    rows.pop()
+                result[sname] = rows
+        except Exception:
+            pass
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
+        return result
+
+    def _parse_ai_rows_fast(self, rows: list[tuple], fallback_settings: dict | None = None) -> tuple[dict, list[dict]]:
+        fb = fallback_settings or {}
+        defs = theme_helper.AI_PROMPT_PROFILE_DEFS if HAS_THEME_HELPER else FALLBACK_AI_PROMPT_DEFS
+        settings = {
+            "time_range": fb.get("time_range", "0:00-0:00"),
+            "weekdays": fb.get("weekdays", "毎日"),
+            "interval": fb.get("interval", "120~360分"),
+            "active": fb.get("active", "有効"),
+            "memo": fb.get("memo", theme_helper.DEFAULT_AI_MEMO if HAS_THEME_HELPER else ""),
+            "ai_engine": "duckai",
+            "ai_model": "",
+            "ai_fallback": "",
+            "ai_window_link": "1",
+            "ai_api_or_url": "",
+        }
+        for d in defs:
+            settings[d["key"]] = d["default"]
+
+        a1 = normalize_text(self._row_cell(rows, 1, 1))
+        b1 = normalize_text(self._row_cell(rows, 1, 2))
+        c1 = normalize_text(self._row_cell(rows, 1, 3))
+        if "実行時間" in a1 and ("曜日" in b1 or "間隔" in c1):
+            t_range = normalize_text(self._row_cell(rows, 2, 1))
+            wk = normalize_text(self._row_cell(rows, 2, 2))
+            iv = normalize_text(self._row_cell(rows, 2, 3))
+            c4_hdr = normalize_text(self._row_cell(rows, 1, 4))
+            if "有効" in c4_hdr:
+                act = normalize_text(self._row_cell(rows, 2, 4))
+                memo = str(self._row_cell(rows, 2, 5) or "").strip()
+            else:
+                act = normalize_text(self._row_cell(rows, 2, 5))
+                memo = str(self._row_cell(rows, 2, 6) or "").strip()
+            if t_range:
+                settings["time_range"] = t_range
+            if wk:
+                settings["weekdays"] = wk
+            if iv:
+                settings["interval"] = iv
+            if act:
+                settings["active"] = "無効" if act in ("無効", "停止", "OFF", "off", "0", "false", "FALSE") else "有効"
+            if memo:
+                settings["memo"] = memo
+
+        a3 = normalize_text(self._row_cell(rows, 3, 1))
+        if "AIエンジン" in a3:
+            eng = normalize_text(self._row_cell(rows, 4, 1)).lower()
+            if eng:
+                settings["ai_engine"] = eng
+            settings["ai_model"] = str(self._row_cell(rows, 4, 2) or "").strip()
+            settings["ai_fallback"] = str(self._row_cell(rows, 4, 3) or "").strip()
+            raw_win = normalize_text(self._row_cell(rows, 4, 4)).lower()
+            if raw_win in ("0", "off", "false", "無効", "no"):
+                settings["ai_window_link"] = "0"
+            elif raw_win:
+                settings["ai_window_link"] = "1"
+            settings["ai_api_or_url"] = str(self._row_cell(rows, 4, 5) or "").strip()
+
+        label_to_key = {d["label"]: d["key"] for d in defs}
+        for r in range(6, min(len(rows), 22) + 1):
+            lbl = normalize_text(self._row_cell(rows, r, 1))
+            if lbl in label_to_key:
+                val = self._row_cell(rows, r, 2)
+                settings[label_to_key[lbl]] = "" if val is None else str(val)
+
+        header_row = 16
+        header_names = (
+            "ツイート文章", "ポスト文章", "ツイート本文", "本文", "text",
+            "aiプロンプト", "プロンプト",
+        )
+        for r in range(1, min(len(rows), 25) + 1):
+            row = rows[r - 1]
+            for c_val in row[1:12]:
+                nv = normalize_text(c_val).lower()
+                if nv in header_names or nv.startswith("aiプロンプト"):
+                    header_row = r
+                    break
+            else:
+                continue
+            break
+
+        prompts: list[dict] = []
+        for r in range(header_row + 1, len(rows) + 1):
+            txt = str(self._row_cell(rows, r, 2) or "").strip()
+            pt = str(self._row_cell(rows, r, 3) or "").strip()
+            img = str(self._row_cell(rows, r, 4) or "").strip()
+            st = normalize_text(self._row_cell(rows, r, 5))
+            dt = str(self._row_cell(rows, r, 6) or "").strip()
+            if not txt and not img and not pt:
+                continue
+            prompts.append({
+                "no": self._row_cell(rows, r, 1),
+                "text": txt,
+                "post_time": pt,
+                "image": img,
+                "status": "無効" if st in ("無効", "停止", "OFF", "off", "0", "false") else "有効",
+                "posted_at": dt,
+            })
+        return settings, prompts
+
+    def _parse_theme_rows_fast(self, rows: list[tuple], fallback_settings: dict) -> tuple[dict, list[dict]]:
+        settings = dict(fallback_settings)
+        a1 = normalize_text(self._row_cell(rows, 1, 1))
+        b1 = normalize_text(self._row_cell(rows, 1, 2))
+        c1 = normalize_text(self._row_cell(rows, 1, 3))
+        has_banner = "実行時間" in a1 and ("曜日" in b1 or "間隔" in c1)
+        if has_banner:
+            t_range = normalize_text(self._row_cell(rows, 2, 1))
+            wk = normalize_text(self._row_cell(rows, 2, 2))
+            iv = normalize_text(self._row_cell(rows, 2, 3))
+            md = normalize_text(self._row_cell(rows, 2, 4))
+            act = normalize_text(self._row_cell(rows, 2, 5))
+            memo = str(self._row_cell(rows, 2, 6) or "").strip()
+            if t_range:
+                settings["time_range"] = t_range
+            if wk:
+                settings["weekdays"] = wk
+            if iv:
+                settings["interval"] = iv
+            if md:
+                if md.startswith("0") or ("上" in md and "ランダム" not in md):
+                    settings["mode"] = "0: 上から順"
+                elif md.startswith("1") or "ランダム" in md:
+                    settings["mode"] = "1: ランダム"
+                else:
+                    settings["mode"] = md
+            if act:
+                settings["active"] = "無効" if act in ("無効", "停止", "OFF", "off", "0", "false", "FALSE") else "有効"
+            if memo:
+                settings["memo"] = memo
+
+        hdr_row = 4 if has_banner else 1
+        for r in range(3 if has_banner else 1, min(15, len(rows)) + 1):
+            row = rows[r - 1]
+            if any(normalize_text(v).lower() in ("ツイート文章", "ポスト文章", "ツイート本文", "本文", "text") for v in row[:12]):
+                hdr_row = r
+                break
+
+        text_col, pt_col, img_col, st_col, dt_col = 2, (3 if has_banner else None), (4 if has_banner else 3), (5 if has_banner else 4), (6 if has_banner else 5)
+        if 1 <= hdr_row <= len(rows):
+            for c_idx, val in enumerate(rows[hdr_row - 1], start=1):
+                h = normalize_text(val).lower()
+                if h in ("ツイート文章", "ポスト文章", "ツイート本文", "本文", "text"):
+                    text_col = c_idx
+                elif h in ("投稿時間", "投稿時間帯", "時間指定", "post_time", "time"):
+                    pt_col = c_idx
+                elif h in ("画像パス", "画像", "image"):
+                    img_col = c_idx
+                elif h in ("ステータス", "status"):
+                    st_col = c_idx
+                elif h in ("投稿日時", "posted_at"):
+                    dt_col = c_idx
+
+        tweets: list[dict] = []
+        for r in range(hdr_row + 1, len(rows) + 1):
+            txt = str(self._row_cell(rows, r, text_col) or "").strip()
+            if not txt:
+                continue
+            st_raw = normalize_text(self._row_cell(rows, r, st_col)).lower()
+            if st_raw in ("posted", "投稿済み", "投稿済", "完了"):
+                st = "posted"
+            elif st_raw in ("skipped", "スキップ"):
+                st = "skipped"
+            else:
+                st = "pending"
+            tweets.append({
+                "no": self._row_cell(rows, r, 1) if text_col != 1 else (len(tweets) + 1),
+                "text": txt,
+                "post_time": str(self._row_cell(rows, r, pt_col) or "").strip() if pt_col else "",
+                "image": str(self._row_cell(rows, r, img_col) or "").strip() if img_col else "",
+                "status": st,
+                "posted_at": str(self._row_cell(rows, r, dt_col) or "").strip() if dt_col else "",
+            })
+        return settings, tweets
+
     def _read_excel_theme_summary(self, excel_path: str, now_dt: datetime) -> list[dict]:
         summaries = []
-        if not HAS_OPENPYXL or not excel_path or not os.path.exists(excel_path):
-            return summaries
-        try:
-            wb = openpyxl.load_workbook(excel_path, data_only=True)
-            for sname in wb.sheetnames:
-                if sname in LEGACY_IGNORED_SHEETS:
-                    continue
-                ws = wb[sname]
-                a1 = normalize_text(ws.cell(1, 1).value)
-                b1 = normalize_text(ws.cell(1, 2).value)
-                has_banner = ("実行時間" in a1) and ("曜日" in b1 or "間隔" in normalize_text(ws.cell(1, 3).value))
-                time_range = normalize_text(ws.cell(2, 1).value) or "0:00-0:00" if has_banner else "0:00-0:00"
-                weekdays = normalize_text(ws.cell(2, 2).value) or "毎日" if has_banner else "毎日"
-                interval = normalize_text(ws.cell(2, 3).value) or "120~360分" if has_banner else "120~360分"
-                act_raw = normalize_text(ws.cell(2, 5).value).lower() if has_banner else "有効"
-                enabled = act_raw not in ("無効", "停止", "off", "false", "0", "disable", "disabled", "×", "✕")
-
-                hdr_row = 4 if has_banner else 1
-                for r in range(3 if has_banner else 1, min(15, max(ws.max_row, 4)) + 1):
-                    vals = [normalize_text(ws.cell(r, c).value).lower() for c in range(1, min(ws.max_column, 12) + 1)]
-                    if any(v in ("ツイート文章", "ポスト文章", "ツイート本文", "本文", "text") for v in vals):
-                        hdr_row = r
-                        break
-
-                text_col, pt_col, st_col, dt_col = 2, (3 if has_banner else None), (5 if has_banner else 4), (6 if has_banner else 5)
-                for c in range(1, ws.max_column + 1):
-                    h = normalize_text(ws.cell(hdr_row, c).value).lower()
-                    if h in ("ツイート文章", "ポスト文章", "ツイート本文", "本文", "text"):
-                        text_col = c
-                    elif h in ("投稿時間", "投稿時間帯", "時間指定", "post_time", "time"):
-                        pt_col = c
-                    elif h in ("ステータス", "status"):
-                        st_col = c
-                    elif h in ("投稿日時", "posted_at"):
-                        dt_col = c
-
-                total, unposted, eligible, skipped_time = 0, 0, 0, 0
+        sheets_map = self._read_excel_sheets_fast(excel_path)
+        for sname, rows in sheets_map.items():
+            a3 = normalize_text(self._row_cell(rows, 3, 1))
+            is_ai = ("AIエンジン" in a3) or sname.lower().startswith("aiポスト") or sname.lower() == "ai"
+            if is_ai:
+                ai_st, prompts = self._parse_ai_rows_fast(rows)
+                total = len(prompts)
+                enabled_cnt, eligible, skipped_time = 0, 0, 0
                 last_post = ""
-                for r in range(hdr_row + 1, ws.max_row + 1):
-                    txt = str(ws.cell(r, text_col).value or "").strip()
-                    if not txt:
-                        continue
-                    total += 1
-                    st_val = normalize_text(ws.cell(r, st_col).value).lower()
-                    dt_val = str(ws.cell(r, dt_col).value or "").strip()
+                for pr in prompts:
+                    dt_val = str(pr.get("posted_at") or "").strip()
                     if dt_val and dt_val > last_post:
                         last_post = dt_val
-                    if st_val in ("posted", "投稿済み", "投稿済", "完了", "skipped", "スキップ"):
+                    if str(pr.get("status") or "") == "無効":
                         continue
-                    unposted += 1
-                    pt_val = normalize_text(ws.cell(r, pt_col).value) if pt_col else ""
+                    enabled_cnt += 1
+                    pt_val = normalize_text(pr.get("post_time"))
                     if pt_val and not is_time_in_ranges(pt_val, now_dt=now_dt):
                         skipped_time += 1
                     else:
                         eligible += 1
-
+                enabled = str(ai_st.get("active", "有効")) not in ("無効", "停止", "off", "false", "0")
                 summaries.append({
                     "sheet_name": sname,
-                    "time_range": time_range,
-                    "weekdays": weekdays,
-                    "interval": interval,
+                    "is_ai": True,
+                    "ai_engine": ai_st.get("ai_engine", "duckai"),
+                    "time_range": ai_st.get("time_range", "0:00-0:00"),
+                    "weekdays": ai_st.get("weekdays", "毎日"),
+                    "interval": ai_st.get("interval", "120~360分"),
                     "enabled": enabled,
                     "total": total,
-                    "unposted": unposted,
-                    "eligible": eligible,
+                    "unposted": enabled_cnt,
+                    "eligible": eligible if total > 0 else 1,
                     "skipped_time": skipped_time,
                     "last_post": last_post,
                 })
-        except Exception:
-            pass
+                continue
+
+            st, tws = self._parse_theme_rows_fast(rows, {
+                "time_range": "0:00-0:00",
+                "weekdays": "毎日",
+                "interval": "120~360分",
+                "mode": "1: ランダム",
+                "active": "有効",
+            })
+            enabled = str(st.get("active", "有効")) not in ("無効", "停止", "off", "false", "0")
+            total = len(tws)
+            unposted, eligible, skipped_time = 0, 0, 0
+            last_post = ""
+            for item in tws:
+                dt_val = str(item.get("posted_at") or "").strip()
+                if dt_val and dt_val > last_post:
+                    last_post = dt_val
+                if item.get("status") in ("posted", "skipped"):
+                    continue
+                unposted += 1
+                pt_val = normalize_text(item.get("post_time"))
+                if pt_val and not is_time_in_ranges(pt_val, now_dt=now_dt):
+                    skipped_time += 1
+                else:
+                    eligible += 1
+            summaries.append({
+                "sheet_name": sname,
+                "is_ai": False,
+                "time_range": st.get("time_range", "0:00-0:00"),
+                "weekdays": st.get("weekdays", "毎日"),
+                "interval": st.get("interval", "120~360分"),
+                "enabled": enabled,
+                "total": total,
+                "unposted": unposted,
+                "eligible": eligible,
+                "skipped_time": skipped_time,
+                "last_post": last_post,
+            })
         return summaries
 
-    def refresh_dashboard(self, sim_dt: datetime | None = None):
-        if not hasattr(self, "dash_tree"):
+    def refresh_dashboard(self, sim_dt: datetime | None = None, on_complete=None):
+        if not hasattr(self, "dash_tree") or not HAS_OPENPYXL:
             return
-        for item in self.dash_tree.get_children():
-            self.dash_tree.delete(item)
-        if not HAS_OPENPYXL:
-            return
-
+        with self._dash_lock:
+            self._dash_req_id += 1
+            req_id = self._dash_req_id
         now_dt = sim_dt or datetime.now()
-        paused = load_paused_set(self.app_dir)
-        suspended_map = {e["clean_id"]: e for e in load_suspended_entries(self.app_dir)}
-        status_json = read_json_safe(os.path.join(self.app_dir, "bot_status.json"), {})
-        next_map = status_json.get("next_post_times", {}) if isinstance(status_json, dict) else {}
 
-        acc_path = os.path.join(self.app_dir, "アカウント情報.xlsx")
-        rows_added = 0
-        active_cnt, paused_cnt = 0, 0
-        if os.path.exists(acc_path):
-            try:
-                wb = openpyxl.load_workbook(acc_path, data_only=True)
-                ws = wb["アカウント情報"] if "アカウント情報" in wb.sheetnames else wb.active
-                for r in range(2, ws.max_row + 1):
-                    uid = str(ws.cell(r, 1).value or "").strip()
-                    if not uid:
-                        continue
+        def _worker():
+            paused = load_paused_set(self.app_dir)
+            suspended_map = {e["clean_id"]: e for e in load_suspended_entries(self.app_dir)}
+            status_json = read_json_safe(os.path.join(self.app_dir, "bot_status.json"), {})
+            next_map = status_json.get("next_post_times", {}) if isinstance(status_json, dict) else {}
+
+            acc_path = os.path.join(self.app_dir, "アカウント情報.xlsx")
+            insert_rows: list[tuple] = []
+            active_cnt, paused_cnt = 0, 0
+            if os.path.exists(acc_path):
+                wb = None
+                try:
+                    wb = openpyxl.load_workbook(acc_path, data_only=True, read_only=True)
+                    ws = wb["アカウント情報"] if "アカウント情報" in wb.sheetnames else wb.active
+                    acc_uids = []
+                    for row in ws.iter_rows(min_row=2, max_col=1, values_only=True):
+                        uid = str(row[0] or "").strip() if row else ""
+                        if uid:
+                            acc_uids.append(uid)
+                except Exception:
+                    acc_uids = []
+                finally:
+                    if wb is not None:
+                        try:
+                            wb.close()
+                        except Exception:
+                            pass
+
+                for uid in acc_uids:
+                    if req_id != self._dash_req_id or self._closing.is_set():
+                        return
                     clean_id = sanitize_profile_name(uid).lower()
                     if clean_id in suspended_map:
                         acc_state = "🚫 凍結除外"
@@ -765,18 +1256,17 @@ class XBotControlPanel:
 
                     ex_path = self._find_account_excel_path(uid.replace("@", "").strip())
                     if not ex_path:
-                        self.dash_tree.insert("", tk.END, values=(clean_id, acc_state, "(Excelなし)", "-", "-", "-", "⚠️ ファイルなし", "-", "-"))
-                        rows_added += 1
+                        insert_rows.append((clean_id, acc_state, "(Excelなし)", "-", "-", "-", "⚠️ ファイルなし", "-", "-"))
                         continue
 
                     themes = self._read_excel_theme_summary(ex_path, now_dt)
                     if not themes:
-                        self.dash_tree.insert("", tk.END, values=(clean_id, acc_state, "(シートなし)", "-", "-", "-", "⚠️ 空", "-", "-"))
-                        rows_added += 1
+                        insert_rows.append((clean_id, acc_state, "(シートなし)", "-", "-", "-", "⚠️ 空", "-", "-"))
                         continue
 
                     for t in themes:
                         sname = t["sheet_name"]
+                        is_ai = bool(t.get("is_ai"))
                         if clean_id in suspended_map:
                             judge = "🚫 除外"
                         elif clean_id in paused:
@@ -787,10 +1277,14 @@ class XBotControlPanel:
                             judge = "📅 曜日外"
                         elif not is_time_in_ranges(t["time_range"], now_dt=now_dt):
                             judge = "⏳ 時間外"
+                        elif is_ai and t["total"] == 0:
+                            judge = "🟢 可 (AIメモ生成)"
                         elif t["total"] == 0:
                             judge = "📝 ポスト空"
                         elif t["eligible"] == 0 and t["skipped_time"] > 0:
                             judge = "⏳ 全件時間外"
+                        elif is_ai:
+                            judge = f"🟢 可 (AI {t['eligible']}枠)"
                         else:
                             judge = f"🟢 可 ({t['eligible']}件)"
 
@@ -808,29 +1302,51 @@ class XBotControlPanel:
                                 eta_str = next_map[key]
 
                         rule_str = f"{t['time_range']} / {t['weekdays']} / {t['interval']}"
-                        remain_str = f"{t['unposted']} / {t['total']}"
-                        self.dash_tree.insert(
-                            "", tk.END,
-                            values=(clean_id, acc_state, sname, rule_str, remain_str, str(t["skipped_time"]), judge, t["last_post"] or "-", eta_str),
+                        if is_ai:
+                            theme_disp = f"🤖 {sname} [{t.get('ai_engine', 'duckai')}]"
+                            remain_str = f"AI有効 {t['unposted']}件" if t["total"] > 0 else "AIメモ自動"
+                        else:
+                            theme_disp = sname
+                            remain_str = f"{t['unposted']} / {t['total']}"
+                        insert_rows.append(
+                            (clean_id, acc_state, theme_disp, rule_str, remain_str, str(t["skipped_time"]), judge, t["last_post"] or "-", eta_str)
                         )
-                        rows_added += 1
-            except Exception:
-                pass
 
+            if not self._closing.is_set():
+                self.root.after(0, lambda: self._apply_dashboard_rows(req_id, insert_rows, active_cnt, paused_cnt, now_dt, on_complete))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_dashboard_rows(self, req_id: int, insert_rows: list[tuple], active_cnt: int, paused_cnt: int, now_dt: datetime, on_complete=None):
+        if req_id != self._dash_req_id or not hasattr(self, "dash_tree"):
+            return
+        children = self.dash_tree.get_children()
+        if children:
+            self.dash_tree.delete(*children)
+        for vals in insert_rows:
+            self.dash_tree.insert("", tk.END, values=vals)
         self.dash_summary_lbl.config(
-            text=f"稼働対象: {active_cnt}件 / 休止中: {paused_cnt}件 / 表示行数: {rows_added}行 ({now_dt.strftime('%H:%M')}基準)"
+            text=f"稼働対象: {active_cnt}件 / 休止中: {paused_cnt}件 / 表示行数: {len(insert_rows)}行 ({now_dt.strftime('%H:%M')}基準)"
         )
+        if on_complete:
+            on_complete()
 
-    def _refresh_dashboard_countdowns_only(self):
-        status_json = read_json_safe(os.path.join(self.app_dir, "bot_status.json"), {})
+    def _extract_raw_theme_name(self, theme_disp: str) -> str:
+        s = str(theme_disp or "").strip()
+        if s.startswith("🤖 "):
+            s = s[2:].strip()
+            s = re.sub(r'\s*\[[^\]]+\]$', '', s).strip()
+        return s
+
+    def _refresh_dashboard_countdowns_only(self, status_json: dict | None = None):
         if not isinstance(status_json, dict):
             return
         cur_acc = status_json.get("current_account", "")
         cur_thm = status_json.get("current_theme", "")
-        if cur_acc:
-            self.active_task_lbl.config(text=f"▶ 処理中: @{cur_acc} ({cur_thm})")
-        else:
-            self.active_task_lbl.config(text="")
+        task_txt = f"▶ 処理中: @{cur_acc} ({cur_thm})" if cur_acc else ""
+        if task_txt != self._last_active_task_txt:
+            self._last_active_task_txt = task_txt
+            self.active_task_lbl.config(text=task_txt)
 
         next_map = status_json.get("next_post_times", {})
         if not next_map or not hasattr(self, "dash_tree"):
@@ -839,13 +1355,16 @@ class XBotControlPanel:
         for iid in self.dash_tree.get_children():
             vals = list(self.dash_tree.item(iid, "values"))
             if len(vals) >= 9:
-                key = f"{vals[0]}|{vals[2]}"
+                raw_thm = self._extract_raw_theme_name(vals[2])
+                key = f"{vals[0]}|{raw_thm}"
                 if key in next_map:
                     try:
                         target_dt = datetime.strptime(next_map[key], "%Y-%m-%d %H:%M:%S")
                         diff = int((target_dt - now).total_seconds())
-                        vals[8] = f"{target_dt.strftime('%H:%M')} (あと{diff//60}分{diff%60:02d}秒)" if diff > 0 else "順番待ち"
-                        self.dash_tree.item(iid, values=vals)
+                        new_eta = f"{target_dt.strftime('%H:%M')} (あと{diff//60}分{diff%60:02d}秒)" if diff > 0 else "順番待ち"
+                        if vals[8] != new_eta:
+                            vals[8] = new_eta
+                            self.dash_tree.item(iid, values=vals)
                     except Exception:
                         pass
 
@@ -875,7 +1394,7 @@ class XBotControlPanel:
             return
         vals = self.dash_tree.item(sel[0], "values")
         clean_id = str(vals[0]).strip()
-        theme_name = str(vals[2]).strip()
+        theme_name = self._extract_raw_theme_name(vals[2])
         if theme_name.startswith("("):
             theme_name = ""
 
@@ -926,8 +1445,10 @@ class XBotControlPanel:
             return
         now = datetime.now()
         sim_dt = now.replace(hour=m // 60, minute=m % 60, second=0, microsecond=0)
-        self.refresh_dashboard(sim_dt=sim_dt)
-        messagebox.showinfo("シミュレーション反映", f"{sim_dt.strftime('%H:%M')} 時点での各テーマ・ポスト判定を一覧に反映しました。")
+        self.refresh_dashboard(
+            sim_dt=sim_dt,
+            on_complete=lambda: messagebox.showinfo("シミュレーション反映", f"{sim_dt.strftime('%H:%M')} 時点での各テーマ・ポスト判定を一覧に反映しました。"),
+        )
 
     def _jump_from_dashboard_to_theme(self):
         sel = self.dash_tree.selection()
@@ -935,7 +1456,7 @@ class XBotControlPanel:
             return
         vals = self.dash_tree.item(sel[0], "values")
         clean_id = str(vals[0]).strip()
-        theme_name = str(vals[2]).strip()
+        theme_name = self._extract_raw_theme_name(vals[2])
         ex_path = self._find_account_excel_path(clean_id)
         if not ex_path:
             return
@@ -1027,6 +1548,7 @@ class XBotControlPanel:
         self.theme_sheet_combo.pack(side=tk.LEFT, padx=(6, 6))
         self.theme_sheet_combo.bind("<<ComboboxSelected>>", lambda _e: self.on_theme_sheet_changed())
 
+        tk.Button(sel_bar, text="＋ AIポスト作成", command=self.add_ai_post_sheet, font=("Yu Gothic UI", 8, "bold"), bg="#7c3aed", fg="#ffffff", relief=tk.FLAT, padx=8, pady=4, cursor="hand2").pack(side=tk.LEFT, padx=(0, 4))
         tk.Button(sel_bar, text="＋ テーマ追加", command=self.add_theme_sheet, font=("Yu Gothic UI", 8, "bold"), bg="#059669", fg="#ffffff", relief=tk.FLAT, padx=8, pady=4, cursor="hand2").pack(side=tk.LEFT, padx=(0, 4))
         tk.Button(sel_bar, text="📋 複製", command=self.duplicate_theme_sheet, font=("Yu Gothic UI", 8), bg="#334155", fg="#e2e8f0", relief=tk.FLAT, padx=8, pady=4, cursor="hand2").pack(side=tk.LEFT, padx=(0, 4))
         tk.Button(sel_bar, text="🗑️ テーマ削除", command=self.delete_theme_sheet, font=("Yu Gothic UI", 8), bg="#7f1d1d", fg="#fecaca", relief=tk.FLAT, padx=8, pady=4, cursor="hand2").pack(side=tk.LEFT, padx=(0, 8))
@@ -1039,10 +1561,14 @@ class XBotControlPanel:
 
         st_top = tk.Frame(st_card, bg="#1e293b")
         st_top.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(st_top, text="選択中テーマの設定 (1〜2行目)", fg="#38bdf8", bg="#1e293b", font=("Yu Gothic UI", 9, "bold")).pack(side=tk.LEFT)
-        tk.Button(st_top, text="🔄 このExcel全テーマを一括リセット", command=lambda: self.reset_theme_status(all_sheets=True), font=("Yu Gothic UI", 8), bg="#475569", fg="#f8fafc", relief=tk.FLAT, padx=8, pady=3, cursor="hand2").pack(side=tk.RIGHT, padx=(6, 0))
-        tk.Button(st_top, text="🔄 このテーマのみステータス一括リセット", command=lambda: self.reset_theme_status(all_sheets=False), font=("Yu Gothic UI", 8, "bold"), bg="#d97706", fg="#ffffff", relief=tk.FLAT, padx=8, pady=3, cursor="hand2").pack(side=tk.RIGHT, padx=(6, 0))
-        tk.Button(st_top, text="💾 このテーマ設定を保存", command=self.save_current_theme_settings, font=("Yu Gothic UI", 9, "bold"), bg="#2563eb", fg="#ffffff", relief=tk.FLAT, padx=12, pady=3, cursor="hand2").pack(side=tk.RIGHT)
+        self.st_title_lbl = tk.Label(st_top, text="選択中テーマの設定 (1〜2行目)", fg="#38bdf8", bg="#1e293b", font=("Yu Gothic UI", 9, "bold"))
+        self.st_title_lbl.pack(side=tk.LEFT)
+
+        self.btn_reset_all_sheets = tk.Button(st_top, text="🔄 全固定テーマを一括リセット", command=lambda: self.reset_theme_status(all_sheets=True), font=("Yu Gothic UI", 8), bg="#475569", fg="#f8fafc", relief=tk.FLAT, padx=8, pady=3, cursor="hand2")
+        self.btn_reset_all_sheets.pack(side=tk.RIGHT, padx=(6, 0))
+        self.btn_reset_sheet = tk.Button(st_top, text="🔄 このテーマのみステータス一括リセット", command=lambda: self.reset_theme_status(all_sheets=False), font=("Yu Gothic UI", 8, "bold"), bg="#d97706", fg="#ffffff", relief=tk.FLAT, padx=8, pady=3, cursor="hand2")
+        self.btn_reset_sheet.pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(st_top, text="💾 このシート設定を保存", command=self.save_current_theme_settings, font=("Yu Gothic UI", 9, "bold"), bg="#2563eb", fg="#ffffff", relief=tk.FLAT, padx=12, pady=3, cursor="hand2").pack(side=tk.RIGHT)
 
         st_fields = tk.Frame(st_card, bg="#1e293b")
         st_fields.pack(fill=tk.X)
@@ -1062,14 +1588,134 @@ class XBotControlPanel:
             tk.Label(st_fields, text=lbl, fg="#cbd5e1", bg="#1e293b", font=("Yu Gothic UI", 9)).pack(side=tk.LEFT, padx=(0, 3))
             tk.Entry(st_fields, textvariable=var, width=w, bg="#0b1220", fg="#ffffff", insertbackground="#ffffff", relief=tk.FLAT, highlightthickness=1, highlightbackground="#475569").pack(side=tk.LEFT, padx=(0, 10), ipady=2)
 
-        tk.Label(st_fields, text="モード:", fg="#cbd5e1", bg="#1e293b", font=("Yu Gothic UI", 9)).pack(side=tk.LEFT, padx=(0, 3))
-        ttk.Combobox(st_fields, textvariable=self.th_mode_var, values=["1: ランダム", "0: 上から順"], state="readonly", width=13).pack(side=tk.LEFT, padx=(0, 10))
+        self.th_mode_lbl = tk.Label(st_fields, text="モード:", fg="#cbd5e1", bg="#1e293b", font=("Yu Gothic UI", 9))
+        self.th_mode_lbl.pack(side=tk.LEFT, padx=(0, 3))
+        self.th_mode_combo = ttk.Combobox(st_fields, textvariable=self.th_mode_var, values=["1: ランダム", "0: 上から順"], state="readonly", width=13)
+        self.th_mode_combo.pack(side=tk.LEFT, padx=(0, 10))
 
-        tk.Label(st_fields, text="状態:", fg="#cbd5e1", bg="#1e293b", font=("Yu Gothic UI", 9)).pack(side=tk.LEFT, padx=(0, 3))
+        self.th_act_lbl = tk.Label(st_fields, text="状態:", fg="#cbd5e1", bg="#1e293b", font=("Yu Gothic UI", 9))
+        self.th_act_lbl.pack(side=tk.LEFT, padx=(0, 3))
         ttk.Combobox(st_fields, textvariable=self.th_active_var, values=["有効", "無効"], state="readonly", width=7).pack(side=tk.LEFT, padx=(0, 10))
 
         tk.Label(st_fields, text="メモ:", fg="#cbd5e1", bg="#1e293b", font=("Yu Gothic UI", 9)).pack(side=tk.LEFT, padx=(0, 3))
         tk.Entry(st_fields, textvariable=self.th_memo_var, width=26, bg="#0b1220", fg="#cbd5e1", insertbackground="#ffffff", relief=tk.FLAT, highlightthickness=1, highlightbackground="#475569").pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=2)
+
+        # AI設定専用パネル（AIポストシート選択時のみ表示）
+        self.ai_fields_frame = tk.Frame(st_card, bg="#1e1b4b", padx=10, pady=8, highlightthickness=1, highlightbackground="#6d28d9")
+        self.th_ai_engine_var = tk.StringVar(value="duckai")
+        self.th_ai_model_var = tk.StringVar()
+        self.th_ai_fallback_var = tk.StringVar()
+        self.th_ai_winlink_var = tk.StringVar(value="1: ON (AI専用固定窓)")
+        self.th_ai_api_var = tk.StringVar()
+
+        ai_r1 = tk.Frame(self.ai_fields_frame, bg="#1e1b4b")
+        ai_r1.pack(fill=tk.X, pady=(0, 6))
+
+        engines = ai_post_engine.SUPPORTED_AI_ENGINES if HAS_AI_ENGINE else FALLBACK_AI_ENGINES
+        tk.Label(ai_r1, text="🤖 AIエンジン(,複数可):", fg="#ddd6fe", bg="#1e1b4b", font=("Yu Gothic UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        self.th_ai_engine_combo = ttk.Combobox(ai_r1, textvariable=self.th_ai_engine_var, values=engines, state="normal", width=22)
+        self.th_ai_engine_combo.pack(side=tk.LEFT, padx=(0, 12))
+
+        tk.Label(ai_r1, text="AIモデル名(,複数可):", fg="#cbd5e1", bg="#1e1b4b", font=("Yu Gothic UI", 9)).pack(side=tk.LEFT, padx=(0, 4))
+        tk.Entry(ai_r1, textvariable=self.th_ai_model_var, width=22, bg="#0b1220", fg="#ffffff", insertbackground="#ffffff", relief=tk.FLAT, highlightthickness=1, highlightbackground="#6366f1").pack(side=tk.LEFT, padx=(0, 12), ipady=2)
+
+        tk.Label(ai_r1, text="フォールバック候補(空=自動/off=なし):", fg="#cbd5e1", bg="#1e1b4b", font=("Yu Gothic UI", 9)).pack(side=tk.LEFT, padx=(0, 4))
+        tk.Entry(ai_r1, textvariable=self.th_ai_fallback_var, width=24, bg="#0b1220", fg="#fde68a", insertbackground="#ffffff", relief=tk.FLAT, highlightthickness=1, highlightbackground="#6366f1").pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=2)
+
+        ai_r2 = tk.Frame(self.ai_fields_frame, bg="#1e1b4b")
+        ai_r2.pack(fill=tk.X, pady=(0, 4))
+
+        tk.Label(ai_r2, text="AI専用ウィンドウ連携:", fg="#ddd6fe", bg="#1e1b4b", font=("Yu Gothic UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Combobox(ai_r2, textvariable=self.th_ai_winlink_var, values=["1: ON (AI専用固定窓)", "0: OFF (API/HTTPのみ)"], state="readonly", width=22).pack(side=tk.LEFT, padx=(0, 12))
+
+        tk.Label(ai_r2, text="AI APIキー / 接続URL(,複数可):", fg="#cbd5e1", bg="#1e1b4b", font=("Yu Gothic UI", 9)).pack(side=tk.LEFT, padx=(0, 4))
+        tk.Entry(ai_r2, textvariable=self.th_ai_api_var, width=30, bg="#0b1220", fg="#a5f3fc", insertbackground="#ffffff", relief=tk.FLAT, highlightthickness=1, highlightbackground="#6366f1").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10), ipady=2)
+
+        tk.Button(ai_r2, text="✨ AIテスト生成", command=self.test_generate_ai_post_preview, font=("Yu Gothic UI", 8, "bold"), bg="#8b5cf6", fg="#ffffff", relief=tk.FLAT, padx=10, pady=3, cursor="hand2").pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(ai_r2, text="🤖 AI専用固定窓を開く", command=self.launch_ai_fixed_window, font=("Yu Gothic UI", 8, "bold"), bg="#4c1d95", fg="#f5f3ff", relief=tk.FLAT, padx=10, pady=3, cursor="hand2").pack(side=tk.LEFT)
+
+        tk.Label(
+            self.ai_fields_frame,
+            text="※ カンマ「,」区切りでエンジン(例: duckai, talkai, deepai)・モデル・APIキー/URLを複数指定可（先頭失敗時はログイン不要サイト優先で自動切替）",
+            fg="#c4b5fd", bg="#1e1b4b", font=("Yu Gothic UI", 8)
+        ).pack(anchor="w")
+
+        ai_r3 = tk.Frame(self.ai_fields_frame, bg="#1e1b4b")
+        ai_r3.pack(fill=tk.X, pady=(6, 0))
+        tk.Label(
+            ai_r3,
+            text="📝 AIプロンプト構成（送信時は上から順に【】付きで送信 ／ 空欄項目は省略）:",
+            fg="#ddd6fe", bg="#1e1b4b", font=("Yu Gothic UI", 8, "bold")
+        ).pack(side=tk.LEFT)
+        self._ai_profile_expanded = False
+        self.btn_toggle_ai_profile = tk.Button(
+            ai_r3,
+            text="▼ 8項目を展開表示",
+            command=self.toggle_ai_profile_panel,
+            font=("Yu Gothic UI", 8, "bold"),
+            bg="#312e81",
+            fg="#e0e7ff",
+            relief=tk.FLAT,
+            padx=8,
+            pady=2,
+            cursor="hand2",
+        )
+        self.btn_toggle_ai_profile.pack(side=tk.LEFT, padx=(8, 4))
+        tk.Button(
+            ai_r3,
+            text="🎨 パステル表で全項目・固定プロンプトを編集",
+            command=self.open_ai_profile_editor_modal,
+            font=("Yu Gothic UI", 8, "bold"),
+            bg="#6d28d9",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=2,
+            cursor="hand2",
+        ).pack(side=tk.LEFT)
+
+        self.ai_profile_panel = tk.Frame(self.ai_fields_frame, bg="#1e1b4b", pady=6)
+        self.th_ai_profile_widgets: dict[str, tk.Text] = {}
+        defs = theme_helper.AI_PROMPT_PROFILE_DEFS if HAS_THEME_HELPER else FALLBACK_AI_PROMPT_DEFS
+        for col_idx in (0, 1):
+            self.ai_profile_panel.columnconfigure(col_idx, weight=1)
+        for idx, pdef in enumerate(defs):
+            r_grid = idx // 2
+            c_grid = idx % 2
+            cell = tk.Frame(
+                self.ai_profile_panel,
+                bg="#0f172a",
+                padx=6,
+                pady=4,
+                highlightthickness=1,
+                highlightbackground="#4c1d95",
+            )
+            cell.grid(row=r_grid, column=c_grid, sticky="nsew", padx=(0, 6 if c_grid == 0 else 0), pady=(0, 4))
+            hdr_badge = tk.Label(
+                cell,
+                text=f"【{pdef['label']}】",
+                bg=f"#{pdef['color']}",
+                fg="#1e1b4b",
+                font=("Yu Gothic UI", 8, "bold"),
+                padx=6,
+                pady=1,
+            )
+            hdr_badge.pack(anchor="w")
+            txt_box = tk.Text(
+                cell,
+                height=2,
+                font=("Yu Gothic UI", 8),
+                bg="#0b1220",
+                fg="#f8fafc",
+                insertbackground="#ffffff",
+                relief=tk.FLAT,
+                highlightthickness=1,
+                highlightbackground="#475569",
+                wrap=tk.WORD,
+            )
+            txt_box.pack(fill=tk.X, pady=(2, 0))
+            txt_box.insert("1.0", pdef["default"])
+            self.th_ai_profile_widgets[pdef["key"]] = txt_box
 
         # Row 2: Tweets Treeview + Inline Editor
         post_card = tk.Frame(container, bg="#1e293b", padx=10, pady=8, highlightthickness=1, highlightbackground="#334155")
@@ -1101,7 +1747,8 @@ class XBotControlPanel:
 
         left_edit = tk.Frame(edit_box, bg="#0f172a")
         left_edit.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 10))
-        tk.Label(left_edit, text="ツイート文章（改行可・スピンタックス {A|B} 対応）:", fg="#cbd5e1", bg="#0f172a", font=("Yu Gothic UI", 8, "bold")).pack(anchor="w")
+        self.post_text_lbl = tk.Label(left_edit, text="ツイート文章（改行可・スピンタックス {A|B} 対応）:", fg="#cbd5e1", bg="#0f172a", font=("Yu Gothic UI", 8, "bold"))
+        self.post_text_lbl.pack(anchor="w")
         self.post_text_widget = tk.Text(
             left_edit, height=3, font=("Yu Gothic UI", 9),
             bg="#0b1220", fg="#ffffff", insertbackground="#ffffff", relief=tk.FLAT, highlightthickness=1, highlightbackground="#475569"
@@ -1119,8 +1766,10 @@ class XBotControlPanel:
 
         tk.Label(r1, text="投稿時間(例 7～10 / 空=随時):", fg="#cbd5e1", bg="#0f172a", font=("Yu Gothic UI", 8)).pack(side=tk.LEFT)
         tk.Entry(r1, textvariable=self.post_ptime_var, width=16, bg="#0b1220", fg="#fbbf24", insertbackground="#ffffff", relief=tk.FLAT, highlightthickness=1, highlightbackground="#475569").pack(side=tk.LEFT, padx=(4, 10), ipady=2)
-        tk.Label(r1, text="ステータス:", fg="#cbd5e1", bg="#0f172a", font=("Yu Gothic UI", 8)).pack(side=tk.LEFT)
-        ttk.Combobox(r1, textvariable=self.post_status_var, values=["pending", "posted", "skipped"], state="readonly", width=10).pack(side=tk.LEFT, padx=(4, 0))
+        self.post_status_lbl = tk.Label(r1, text="ステータス:", fg="#cbd5e1", bg="#0f172a", font=("Yu Gothic UI", 8))
+        self.post_status_lbl.pack(side=tk.LEFT)
+        self.post_status_combo = ttk.Combobox(r1, textvariable=self.post_status_var, values=["pending", "posted", "skipped"], state="readonly", width=10)
+        self.post_status_combo.pack(side=tk.LEFT, padx=(4, 0))
 
         r2 = tk.Frame(right_edit, bg="#0f172a")
         r2.pack(fill=tk.X, pady=(0, 6))
@@ -1131,7 +1780,7 @@ class XBotControlPanel:
 
         r3 = tk.Frame(right_edit, bg="#0f172a")
         r3.pack(fill=tk.X)
-        tk.Button(r3, text="＋ 新規ポスト追加", command=self.add_post_row, bg="#10b981", fg="#052e16", font=("Yu Gothic UI", 9, "bold"), relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(r3, text="＋ 新規行追加", command=self.add_post_row, bg="#10b981", fg="#052e16", font=("Yu Gothic UI", 9, "bold"), relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.LEFT, padx=(0, 6))
         tk.Button(r3, text="💾 選択行を更新", command=self.update_post_row, bg="#2563eb", fg="#ffffff", font=("Yu Gothic UI", 9, "bold"), relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.LEFT, padx=(0, 6))
         tk.Button(r3, text="🗑️ 選択行を削除", command=self.delete_post_row, bg="#7f1d1d", fg="#fecaca", font=("Yu Gothic UI", 9, "bold"), relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.LEFT)
 
@@ -1145,6 +1794,7 @@ class XBotControlPanel:
     def refresh_theme_account_list(self):
         if not hasattr(self, "theme_acc_combo"):
             return
+        self._dirty_tabs.discard("themes")
         files = []
         for path in sorted(glob.glob(os.path.join(self.app_dir, "*.xlsx"))):
             fn = os.path.basename(path)
@@ -1169,19 +1819,28 @@ class XBotControlPanel:
             self.theme_sheet_combo["values"] = []
             self.theme_sheet_var.set("")
             return
+        wb = None
         try:
-            wb = openpyxl.load_workbook(ex_path, data_only=True)
+            wb = openpyxl.load_workbook(ex_path, data_only=True, read_only=True)
             sheets = [s for s in wb.sheetnames if s not in LEGACY_IGNORED_SHEETS]
-            self.theme_sheet_combo["values"] = sheets
-            if sheets:
-                cur_s = self.theme_sheet_var.get()
-                if cur_s not in sheets:
-                    self.theme_sheet_var.set(sheets[0])
-                self.on_theme_sheet_changed()
-            else:
-                self.theme_sheet_var.set("")
         except Exception as e:
             self.append_log(f"⚠️ Excelシート一覧読込エラー: {e}\n")
+            return
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
+
+        self.theme_sheet_combo["values"] = sheets
+        if sheets:
+            cur_s = self.theme_sheet_var.get()
+            if cur_s not in sheets:
+                self.theme_sheet_var.set(sheets[0])
+            self.on_theme_sheet_changed()
+        else:
+            self.theme_sheet_var.set("")
 
     def on_theme_sheet_changed(self):
         ex_path = self._get_current_theme_excel_path()
@@ -1189,42 +1848,102 @@ class XBotControlPanel:
         if not ex_path or not sname or not HAS_OPENPYXL:
             return
         try:
-            wb = openpyxl.load_workbook(ex_path, data_only=True)
-            if sname not in wb.sheetnames:
+            sheets_map = self._read_excel_sheets_fast(ex_path, target_sheet=sname)
+            if sname not in sheets_map:
                 return
-            ws = wb[sname]
-            default_st = {
-                "time_range": "0:00-0:00",
-                "weekdays": "毎日",
-                "interval": "120~360分",
-                "mode": "1: ランダム",
-                "active": "有効",
-                "memo": theme_helper.DEFAULT_MEMO if HAS_THEME_HELPER else "",
-            }
-            if HAS_THEME_HELPER:
-                settings, tweets = theme_helper._read_existing_sheet_data(ws, default_st)
+            rows = sheets_map[sname]
+            a3 = normalize_text(self._row_cell(rows, 3, 1))
+            is_ai = ("AIエンジン" in a3) or sname.lower().startswith("aiポスト") or sname.lower() == "ai"
+            self._is_current_ai_sheet = is_ai
+
+            if is_ai:
+                defs = theme_helper.AI_PROMPT_PROFILE_DEFS if HAS_THEME_HELPER else FALLBACK_AI_PROMPT_DEFS
+                default_st = {
+                    "time_range": "0:00-0:00",
+                    "weekdays": "毎日",
+                    "interval": "120~360分",
+                    "active": "有効",
+                    "memo": theme_helper.DEFAULT_AI_MEMO if HAS_THEME_HELPER else "",
+                }
+                settings, tweets = self._parse_ai_rows_fast(rows, default_st)
+
+                self.st_title_lbl.config(text="🤖 AIポスト専用設定（固定ポストとは完全分離 / AI専用固定窓連携対応）", fg="#c4b5fd")
+                self.th_mode_lbl.pack_forget()
+                self.th_mode_combo.pack_forget()
+                self.btn_reset_sheet.pack_forget()
+                self.btn_reset_all_sheets.pack_forget()
+                if not self.ai_fields_frame.winfo_ismapped():
+                    self.ai_fields_frame.pack(fill=tk.X, pady=(8, 0))
+
+                self.th_ai_engine_var.set(settings.get("ai_engine", "duckai"))
+                self.th_ai_model_var.set(settings.get("ai_model", ""))
+                self.th_ai_fallback_var.set(settings.get("ai_fallback", ""))
+                self.th_ai_winlink_var.set(
+                    "0: OFF (API/HTTPのみ)" if str(settings.get("ai_window_link", "1")).strip() == "0" else "1: ON (AI専用固定窓)"
+                )
+                self.th_ai_api_var.set(settings.get("ai_api_or_url", ""))
+                for pdef in defs:
+                    k = pdef["key"]
+                    w = self.th_ai_profile_widgets.get(k)
+                    if w is not None:
+                        w.delete("1.0", tk.END)
+                        w.insert("1.0", settings.get(k, pdef["default"]))
+
+                self.post_tree.heading("text", text="AIプロンプト / 個別テーマ指示文")
+                self.post_tree.heading("status", text="有効/無効")
+                self.post_tree.heading("dt", text="最終生成日時")
+                self.post_text_lbl.config(text="AI個別テーマ指示文（空欄時は上の【プロンプト】設定を使用）:")
+                self.post_status_lbl.config(text="有効/無効:")
+                self.post_status_combo.config(values=["有効", "無効"])
+                self.post_status_var.set("有効")
             else:
-                settings = default_st
-                tweets = []
+                default_st = {
+                    "time_range": "0:00-0:00",
+                    "weekdays": "毎日",
+                    "interval": "120~360分",
+                    "mode": "1: ランダム",
+                    "active": "有効",
+                    "memo": theme_helper.DEFAULT_MEMO if HAS_THEME_HELPER else "",
+                }
+                settings, tweets = self._parse_theme_rows_fast(rows, default_st)
+
+                self.st_title_lbl.config(text="選択中テーマの設定 (1〜2行目)", fg="#38bdf8")
+                self.ai_fields_frame.pack_forget()
+                if not self.th_mode_lbl.winfo_ismapped():
+                    self.th_mode_lbl.pack(side=tk.LEFT, padx=(0, 3), before=self.th_act_lbl)
+                    self.th_mode_combo.pack(side=tk.LEFT, padx=(0, 10), before=self.th_act_lbl)
+                if not self.btn_reset_sheet.winfo_ismapped():
+                    self.btn_reset_all_sheets.pack(side=tk.RIGHT, padx=(6, 0))
+                    self.btn_reset_sheet.pack(side=tk.RIGHT, padx=(6, 0))
+
+                self.th_mode_var.set(settings.get("mode", "1: ランダム"))
+                self.post_tree.heading("text", text="ツイート文章")
+                self.post_tree.heading("status", text="ステータス")
+                self.post_tree.heading("dt", text="投稿日時")
+                self.post_text_lbl.config(text="ツイート文章（改行可・スピンタックス {A|B} 対応）:")
+                self.post_status_lbl.config(text="ステータス:")
+                self.post_status_combo.config(values=["pending", "posted", "skipped"])
+                self.post_status_var.set("pending")
 
             self.th_time_var.set(settings.get("time_range", "0:00-0:00"))
             self.th_week_var.set(settings.get("weekdays", "毎日"))
             self.th_iv_var.set(settings.get("interval", "120~360分"))
-            self.th_mode_var.set(settings.get("mode", "1: ランダム"))
             self.th_active_var.set(settings.get("active", "有効"))
             self.th_memo_var.set(settings.get("memo", ""))
 
             self._theme_tweets_cache = tweets
             self._selected_post_index = None
-            for iid in self.post_tree.get_children():
-                self.post_tree.delete(iid)
+            children = self.post_tree.get_children()
+            if children:
+                self.post_tree.delete(*children)
+            default_row_st = "有効" if is_ai else "pending"
             for idx, t in enumerate(tweets):
                 preview_txt = t["text"].replace("\n", " ⏎ ")
                 if len(preview_txt) > 70:
                     preview_txt = preview_txt[:70] + "..."
                 self.post_tree.insert(
                     "", tk.END, iid=str(idx),
-                    values=(t.get("no") or (idx + 1), preview_txt, t.get("post_time", ""), t.get("image", ""), t.get("status") or "pending", t.get("posted_at", ""))
+                    values=(t.get("no") or (idx + 1), preview_txt, t.get("post_time", ""), t.get("image", ""), t.get("status") or default_row_st, t.get("posted_at", ""))
                 )
         except Exception as e:
             messagebox.showerror("読込エラー", f"シート「{sname}」の読み込みに失敗しました:\n{e}")
@@ -1239,14 +1958,33 @@ class XBotControlPanel:
             if sname not in wb.sheetnames:
                 wb.create_sheet(title=sname)
             ws = wb[sname]
-            if HAS_THEME_HELPER:
-                theme_helper._apply_theme_sheet_design(ws, settings, tweets)
+            if self._is_current_ai_sheet:
+                if HAS_THEME_HELPER:
+                    theme_helper._apply_ai_sheet_design(ws, settings, tweets)
+                else:
+                    ws.cell(2, 1, settings.get("time_range", "0:00-0:00"))
+                    ws.cell(2, 2, settings.get("weekdays", "毎日"))
+                    ws.cell(2, 3, settings.get("interval", "120~360分"))
+                    ws.cell(2, 4, settings.get("active", "有効"))
+                    ws.cell(2, 5, settings.get("memo", ""))
+                    ws.cell(4, 1, settings.get("ai_engine", "duckai"))
+                    ws.cell(4, 2, settings.get("ai_model", ""))
+                    ws.cell(4, 3, settings.get("ai_fallback", ""))
+                    ws.cell(4, 4, settings.get("ai_window_link", "1"))
+                    ws.cell(4, 5, settings.get("ai_api_or_url", ""))
+                    for idx_p, pdef in enumerate(FALLBACK_AI_PROMPT_DEFS):
+                        r_idx = 7 + idx_p
+                        ws.cell(r_idx, 1, pdef["label"])
+                        ws.cell(r_idx, 2, settings.get(pdef["key"], ""))
             else:
-                ws.cell(2, 1, settings.get("time_range", "0:00-0:00"))
-                ws.cell(2, 2, settings.get("weekdays", "毎日"))
-                ws.cell(2, 3, settings.get("interval", "120~360分"))
-                ws.cell(2, 4, settings.get("mode", "1: ランダム"))
-                ws.cell(2, 5, settings.get("active", "有効"))
+                if HAS_THEME_HELPER:
+                    theme_helper._apply_theme_sheet_design(ws, settings, tweets)
+                else:
+                    ws.cell(2, 1, settings.get("time_range", "0:00-0:00"))
+                    ws.cell(2, 2, settings.get("weekdays", "毎日"))
+                    ws.cell(2, 3, settings.get("interval", "120~360分"))
+                    ws.cell(2, 4, settings.get("mode", "1: ランダム"))
+                    ws.cell(2, 5, settings.get("active", "有効"))
             wb.save(ex_path)
             self.on_theme_sheet_changed()
             self.refresh_dashboard()
@@ -1259,6 +1997,27 @@ class XBotControlPanel:
             return False
 
     def _collect_theme_settings_from_ui(self) -> dict:
+        if self._is_current_ai_sheet:
+            win_raw = self.th_ai_winlink_var.get().strip()
+            win_val = "0" if win_raw.startswith("0") else "1"
+            res = {
+                "time_range": self.th_time_var.get().strip() or "0:00-0:00",
+                "weekdays": self.th_week_var.get().strip() or "毎日",
+                "interval": self.th_iv_var.get().strip() or "120~360分",
+                "active": self.th_active_var.get().strip() or "有効",
+                "memo": self.th_memo_var.get().strip() or (theme_helper.DEFAULT_AI_MEMO if HAS_THEME_HELPER else ""),
+                "ai_engine": self.th_ai_engine_var.get().strip().lower() or "duckai",
+                "ai_model": self.th_ai_model_var.get().strip(),
+                "ai_fallback": self.th_ai_fallback_var.get().strip(),
+                "ai_window_link": win_val,
+                "ai_api_or_url": self.th_ai_api_var.get().strip(),
+            }
+            defs = theme_helper.AI_PROMPT_PROFILE_DEFS if HAS_THEME_HELPER else FALLBACK_AI_PROMPT_DEFS
+            for pdef in defs:
+                k = pdef["key"]
+                w = self.th_ai_profile_widgets.get(k)
+                res[k] = w.get("1.0", tk.END).rstrip("\n") if w is not None else pdef["default"]
+            return res
         return {
             "time_range": self.th_time_var.get().strip() or "0:00-0:00",
             "weekdays": self.th_week_var.get().strip() or "毎日",
@@ -1268,15 +2027,165 @@ class XBotControlPanel:
             "memo": self.th_memo_var.get().strip() or (theme_helper.DEFAULT_MEMO if HAS_THEME_HELPER else ""),
         }
 
+    def toggle_ai_profile_panel(self):
+        if self._ai_profile_expanded:
+            self.ai_profile_panel.pack_forget()
+            self._ai_profile_expanded = False
+            self.btn_toggle_ai_profile.config(text="▼ 8項目を展開表示")
+        else:
+            self.ai_profile_panel.pack(fill=tk.X, pady=(4, 0))
+            self._ai_profile_expanded = True
+            self.btn_toggle_ai_profile.config(text="▲ 8項目を折りたたむ")
+
+    def open_ai_profile_editor_modal(self):
+        if not self._is_current_ai_sheet:
+            return
+        win = tk.Toplevel(self.root)
+        win.title("AIプロンプト詳細設定（固定プロンプト + 8項目パステル表）")
+        win.geometry("980x680")
+        win.configure(bg="#0f172a")
+        win.transient(self.root)
+
+        fixed_box = tk.Frame(win, bg="#1e1b4b", padx=12, pady=8, highlightthickness=1, highlightbackground="#6d28d9")
+        fixed_box.pack(fill=tk.X, padx=12, pady=(10, 6))
+        tk.Label(
+            fixed_box,
+            text="🔒 AIへ自動送信される固定プロンプト（先頭固定）",
+            fg="#ddd6fe",
+            bg="#1e1b4b",
+            font=("Yu Gothic UI", 9, "bold"),
+        ).pack(anchor="w")
+        fixed_txt = (
+            ai_post_engine.FIXED_AI_SYSTEM_PROMPT
+            if HAS_AI_ENGINE and hasattr(ai_post_engine, "FIXED_AI_SYSTEM_PROMPT")
+            else (
+                "以下の内容を確認したうえで、設定されたキャラ・指示に沿った魅力的なXのポストのメッセージを作成してください。\n\n"
+                "【作成方針（自動選定）】\n"
+                "設定されたキャラ・指示に沿った切り口を内部で3パターン（共感・補足・視点の共有など）検討し、対象の投稿に最も自然で噛み合っている1つだけを選んでください。\n"
+                " ※検討過程や他案・比較・番号（1. 2. 3. 等）は一切書かず、選んだ1つのポストの本文のみを出力してください。"
+            )
+        )
+        tk.Label(
+            fixed_box,
+            text=fixed_txt,
+            fg="#f8fafc",
+            bg="#0f172a",
+            font=("Yu Gothic UI", 8),
+            justify="left",
+            wraplength=920,
+            padx=8,
+            pady=6,
+        ).pack(fill=tk.X, pady=(4, 0))
+
+        canvas_wrap = tk.Frame(win, bg="#0f172a")
+        canvas_wrap.pack(fill=tk.BOTH, expand=True, padx=12, pady=4)
+        cv = tk.Canvas(canvas_wrap, bg="#ffffff", highlightthickness=1, highlightbackground="#cbd5e1")
+        sb = ttk.Scrollbar(canvas_wrap, orient=tk.VERTICAL, command=cv.yview)
+        inner = tk.Frame(cv, bg="#ffffff")
+        inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+        win_id = cv.create_window((0, 0), window=inner, anchor="nw")
+        cv.bind("<Configure>", lambda e: cv.itemconfigure(win_id, width=e.width))
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        win.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-1 * (e.delta / 120)), "units") if cv.winfo_exists() else None)
+
+        inner.columnconfigure(0, minsize=175)
+        inner.columnconfigure(1, weight=3)
+        inner.columnconfigure(2, weight=2)
+
+        for col_i, h_txt in enumerate(["項目名 (【】付で送信)", "設定値（ここを編集 ／ 空欄で省略）", "各項目の説明"]):
+            tk.Label(
+                inner,
+                text=h_txt,
+                bg="#4c1d95",
+                fg="#ffffff",
+                font=("Yu Gothic UI", 9, "bold"),
+                anchor="w",
+                padx=8,
+                pady=6,
+                relief=tk.SOLID,
+                bd=1,
+            ).grid(row=0, column=col_i, sticky="nsew")
+
+        defs = theme_helper.AI_PROMPT_PROFILE_DEFS if HAS_THEME_HELPER else FALLBACK_AI_PROMPT_DEFS
+        modal_texts: dict[str, tk.Text] = {}
+        for idx, pdef in enumerate(defs, start=1):
+            bg_c = f"#{pdef['color']}"
+            tk.Label(
+                inner,
+                text=f"【{pdef['label']}】",
+                bg=bg_c,
+                fg="#0f172a",
+                font=("Yu Gothic UI", 9, "bold"),
+                anchor="nw",
+                padx=8,
+                pady=8,
+                relief=tk.SOLID,
+                bd=1,
+            ).grid(row=idx, column=0, sticky="nsew")
+
+            ed = tk.Text(
+                inner,
+                height=3,
+                font=("Yu Gothic UI", 9),
+                bg="#ffffff",
+                fg="#0f172a",
+                insertbackground="#0f172a",
+                wrap=tk.WORD,
+                relief=tk.SOLID,
+                bd=1,
+                padx=6,
+                pady=4,
+            )
+            ed.grid(row=idx, column=1, sticky="nsew")
+            src_w = self.th_ai_profile_widgets.get(pdef["key"])
+            cur_val = src_w.get("1.0", tk.END).rstrip("\n") if src_w is not None else pdef["default"]
+            ed.insert("1.0", cur_val)
+            modal_texts[pdef["key"]] = ed
+
+            tk.Label(
+                inner,
+                text=pdef["desc"],
+                bg="#f8fafc",
+                fg="#475569",
+                font=("Yu Gothic UI", 8),
+                anchor="nw",
+                justify="left",
+                wraplength=290,
+                padx=8,
+                pady=8,
+                relief=tk.SOLID,
+                bd=1,
+            ).grid(row=idx, column=2, sticky="nsew")
+
+        foot = tk.Frame(win, bg="#0f172a", pady=8, padx=12)
+        foot.pack(fill=tk.X)
+
+        def _apply_modal(save_now: bool = False):
+            for k, tw in modal_texts.items():
+                dst = self.th_ai_profile_widgets.get(k)
+                if dst is not None:
+                    dst.delete("1.0", tk.END)
+                    dst.insert("1.0", tw.get("1.0", tk.END).rstrip("\n"))
+            if save_now:
+                self.save_current_theme_settings()
+            win.destroy()
+
+        tk.Button(foot, text="キャンセル", command=win.destroy, bg="#334155", fg="#e2e8f0", font=("Yu Gothic UI", 9), relief=tk.FLAT, padx=14, pady=5, cursor="hand2").pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(foot, text="💾 反映してExcelへ保存", command=lambda: _apply_modal(True), bg="#10b981", fg="#052e16", font=("Yu Gothic UI", 9, "bold"), relief=tk.FLAT, padx=16, pady=5, cursor="hand2").pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(foot, text="✓ 画面に反映のみ", command=lambda: _apply_modal(False), bg="#2563eb", fg="#ffffff", font=("Yu Gothic UI", 9, "bold"), relief=tk.FLAT, padx=14, pady=5, cursor="hand2").pack(side=tk.RIGHT)
+
     def save_current_theme_settings(self):
         ex_path = self._get_current_theme_excel_path()
         sname = self.theme_sheet_var.get().strip()
         if not ex_path or not sname:
-            messagebox.showwarning("選択確認", "アカウントExcelとテーマシートを選択してください。")
+            messagebox.showwarning("選択確認", "アカウントExcelとシートを選択してください。")
             return
         if self._save_theme_sheet_back(self._collect_theme_settings_from_ui(), list(self._theme_tweets_cache)):
-            self.append_log(f"💾 [{os.path.basename(ex_path)} / {sname}] のテーマ設定を保存しました。\n")
-            messagebox.showinfo("保存完了", f"「{os.path.basename(ex_path)}」のテーマ「{sname}」設定を保存しました。")
+            kind = "AIポスト設定" if self._is_current_ai_sheet else "テーマ設定"
+            self.append_log(f"💾 [{os.path.basename(ex_path)} / {sname}] の{kind}を保存しました。\n")
+            messagebox.showinfo("保存完了", f"「{os.path.basename(ex_path)}」のシート「{sname}」({kind}) を保存しました。")
 
     def reset_theme_status(self, all_sheets: bool = False):
         ex_path = self._get_current_theme_excel_path()
@@ -1285,8 +2194,8 @@ class XBotControlPanel:
             return
         if not all_sheets and not sname:
             return
-        scope_label = f"「{os.path.basename(ex_path)}」の全テーマ" if all_sheets else f"「{os.path.basename(ex_path)} / {sname}」"
-        if not messagebox.askyesno("ステータス一括リセット確認", f"{scope_label} のステータスをすべて未投稿(pending)にリセットしますか？"):
+        scope_label = f"「{os.path.basename(ex_path)}」の全固定テーマ" if all_sheets else f"「{os.path.basename(ex_path)} / {sname}」"
+        if not messagebox.askyesno("ステータス一括リセット確認", f"{scope_label} のステータスをすべて未投稿(pending)にリセットしますか？\n（※AIポストシートは対象外として保持されます）"):
             return
         try:
             wb = openpyxl.load_workbook(ex_path)
@@ -1295,6 +2204,8 @@ class XBotControlPanel:
                 if ts not in wb.sheetnames:
                     continue
                 ws = wb[ts]
+                if HAS_THEME_HELPER and theme_helper._is_ai_sheet(ws, ts):
+                    continue
                 if HAS_THEME_HELPER:
                     st, tws = theme_helper._read_existing_sheet_data(ws, {"time_range": "0:00-0:00", "weekdays": "毎日", "interval": "120~360分", "mode": "1: ランダム", "active": "有効"})
                     for item in tws:
@@ -1348,6 +2259,23 @@ class XBotControlPanel:
             ]
             if HAS_THEME_HELPER:
                 theme_helper._apply_theme_sheet_design(ws, default_st, sample_tweets)
+                ws_ai = wb.create_sheet(title="AIポスト")
+                default_ai_st = {
+                    "time_range": "0:00-0:00",
+                    "weekdays": "毎日",
+                    "interval": "120~360分",
+                    "active": "無効",
+                    "memo": theme_helper.DEFAULT_AI_MEMO,
+                    "ai_engine": "duckai",
+                    "ai_model": "",
+                    "ai_fallback": "",
+                    "ai_window_link": "1",
+                    "ai_api_or_url": "",
+                }
+                sample_prompts = [
+                    {"no": 1, "text": "読者の共感を呼ぶ自然なXポストを1件作成してください。", "post_time": "", "image": "", "status": "有効", "posted_at": ""},
+                ]
+                theme_helper._apply_ai_sheet_design(ws_ai, default_ai_st, sample_prompts)
             wb.save(target_path)
             self.refresh_excel_files()
             self.refresh_theme_account_list()
@@ -1355,9 +2283,174 @@ class XBotControlPanel:
             self.on_theme_account_changed()
             self.refresh_dashboard()
             self.refresh_accounts()
-            messagebox.showinfo("作成完了", f"テンプレートから「{fname}」を作成しました！")
+            messagebox.showinfo("作成完了", f"テンプレート（テーマ1 + AIポスト）から「{fname}」を作成しました！")
         except Exception as e:
             messagebox.showerror("作成エラー", str(e))
+
+    def add_ai_post_sheet(self, target_excel_path: str | None = None):
+        ex_path = target_excel_path or self._get_current_theme_excel_path()
+        if not ex_path or not HAS_OPENPYXL:
+            messagebox.showwarning("選択確認", "先にアカウントExcelを選択（または作成）してください。")
+            return
+        try:
+            wb = openpyxl.load_workbook(ex_path)
+            base_name = "AIポスト"
+            default_name = base_name
+            idx = 2
+            while default_name in wb.sheetnames:
+                default_name = f"{base_name}{idx}"
+                idx += 1
+            new_name = simpledialog.askstring(
+                "AIポストシート作成",
+                f"「{os.path.basename(ex_path)}」に追加するAIポストシート名（通常ポストとは完全分離されます）:",
+                initialvalue=default_name,
+                parent=self.root,
+            )
+            if not new_name:
+                return
+            new_name = re.sub(r'[\\/*?:\[\]]', "_", new_name.strip())[:31]
+            if not new_name:
+                return
+            if not (new_name.lower().startswith("aiポスト") or new_name.lower() == "ai"):
+                # シート名だけでも確実に判別できるよう推奨しつつ、A3にAIエンジンヘッダーが入るため任意名でもOK
+                pass
+            if new_name in wb.sheetnames:
+                messagebox.showerror("重複", f"シート「{new_name}」はすでに存在します。")
+                return
+            ws = wb.create_sheet(title=new_name)
+            acc_label = os.path.splitext(os.path.basename(ex_path))[0].lstrip("@")
+            default_ai_st = {
+                "time_range": "0:00-0:00",
+                "weekdays": "毎日",
+                "interval": "120~360分",
+                "active": "有効",
+                "memo": theme_helper.DEFAULT_AI_MEMO if HAS_THEME_HELPER else "",
+                "ai_engine": "duckai",
+                "ai_model": "",
+                "ai_fallback": "",
+                "ai_window_link": "1",
+                "ai_api_or_url": "",
+            }
+            sample_prompts = [
+                {
+                    "no": 1,
+                    "text": f"@{acc_label} として、フォロワーの共感を呼ぶ有益なXポストを1件作成してください。",
+                    "post_time": "",
+                    "image": "",
+                    "status": "有効",
+                    "posted_at": "",
+                }
+            ]
+            if HAS_THEME_HELPER:
+                theme_helper._apply_ai_sheet_design(ws, default_ai_st, sample_prompts)
+            wb.save(ex_path)
+            self.refresh_theme_account_list()
+            self.theme_acc_var.set(os.path.basename(ex_path))
+            self.on_theme_account_changed()
+            self.theme_sheet_var.set(new_name)
+            self.on_theme_sheet_changed()
+            self.refresh_dashboard()
+            self.notebook.select(self.tab_themes)
+            self.append_log(f"🤖 [{os.path.basename(ex_path)}] に固定ポストと完全分離された「{new_name}」シートを作成しました。\n")
+        except PermissionError:
+            messagebox.showerror("エラー", "Excelを閉じてから実行してください。")
+        except Exception as e:
+            messagebox.showerror("エラー", str(e))
+
+    def create_ai_post_for_selected_account(self):
+        uid = self.acc_id_var.get().strip()
+        if not uid:
+            messagebox.showwarning("アカウント選択", "アカウント一覧から対象アカウントを選択（またはIDを入力）してください。")
+            return
+        clean = sanitize_profile_name(uid)
+        ex_path = self._find_account_excel_path(clean)
+        if not ex_path:
+            if not messagebox.askyesno("Excel未作成", f"「{clean}.xlsx」がまだ存在しません。\n先に作成してからAIポストシートを追加しますか？"):
+                return
+            self.create_new_account_excel(prefill_name=clean)
+            ex_path = self._find_account_excel_path(clean)
+        if ex_path:
+            self.add_ai_post_sheet(target_excel_path=ex_path)
+
+    def launch_ai_fixed_window(self):
+        if not HAS_AI_ENGINE:
+            messagebox.showerror("モジュール不足", "ai_post_engine.py が見つかりません。")
+            return
+        if not find_chrome_executable():
+            messagebox.showerror("エラー", "Google Chrome が見つかりませんでした。")
+            return
+        self.append_log("🤖 AI専用固定ウィンドウを確認・起動しています...\n")
+
+        def _worker():
+            try:
+                ok = ai_post_engine.ensure_fixed_ai_chrome_window(app_dir=self.app_dir)
+                self.root.after(0, lambda: self._on_ai_window_launched(ok, None))
+            except Exception as exc:
+                self.root.after(0, lambda err_msg=str(exc): self._on_ai_window_launched(False, err_msg))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_ai_window_launched(self, ok: bool, err_msg: str | None):
+        if err_msg:
+            messagebox.showerror("AI窓起動エラー", err_msg)
+            return
+        self._last_ai_alive = bool(ok)
+        self.refresh_profiles()
+        if ok:
+            self.append_log(
+                f"🤖 AI専用固定ウィンドウ ({ai_post_engine.AI_WINDOW_PROFILE_NAME}, CDP:{ai_post_engine.AI_WINDOW_CDP_PORT}) を開きました。\n"
+                "※ 各Xアカウントのブラウザウィンドウとは完全分離されています。ここでChatGPT/Gemini/Claude等にログインしたままにできます。\n"
+            )
+            messagebox.showinfo(
+                "AI専用固定窓 起動",
+                f"AI専用の固定Chromeウィンドウを開きました。\n\n"
+                f"・保存先: browser_sessions/{ai_post_engine.AI_WINDOW_PROFILE_NAME}\n"
+                f"・Xアカウント用のChromeウィンドウとは完全に別管理のため、\n"
+                f"  ボット巡回や停止を行ってもAI専用窓は閉じません。\n"
+                f"・ChatGPT / Gemini / Claude / Grok などに一度ログインしておくとそのまま自動連携できます。",
+            )
+        else:
+            messagebox.showwarning("AI窓起動", "AI専用固定ウィンドウの起動確認がタイムアウトしました。少し待ってから再度お試しください。")
+
+    def test_generate_ai_post_preview(self):
+        if not self._is_current_ai_sheet:
+            return
+        if not HAS_AI_ENGINE:
+            messagebox.showerror("エラー", "ai_post_engine.py が読み込めません。")
+            return
+        settings = self._collect_theme_settings_from_ui()
+        prompt_txt = self.post_text_widget.get("1.0", tk.END).strip()
+        if not prompt_txt and self._theme_tweets_cache:
+            prompt_txt = str(self._theme_tweets_cache[0].get("text") or "").strip()
+        if not prompt_txt and not str(settings.get("ai_main_prompt") or "").strip():
+            prompt_txt = settings.get("memo") or ""
+
+        ex_path = self._get_current_theme_excel_path() or ""
+        acc_label = os.path.splitext(os.path.basename(ex_path))[0].lstrip("@") or "preview"
+        self.append_log(f"✨ AIテスト生成を実行中 (エンジン={settings['ai_engine']} / モデル={settings['ai_model'] or '既定'})...\n")
+
+        def _worker():
+            try:
+                generated, used_eng = ai_post_engine.generate_ai_post(
+                    prompt_instruction=prompt_txt,
+                    ai_settings=settings,
+                    account_name=acc_label,
+                    clean_id=acc_label.lower(),
+                    app_dir=self.app_dir,
+                )
+                self.root.after(0, lambda: self._on_ai_preview_done(generated, used_eng, None))
+            except Exception as exc:
+                self.root.after(0, lambda: self._on_ai_preview_done("", "", str(exc)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_ai_preview_done(self, text: str, used_eng: str, err: str | None):
+        if err:
+            self.append_log(f"⚠️ AIテスト生成エラー: {err}\n")
+            messagebox.showerror("AIテスト生成エラー", err)
+            return
+        self.append_log(f"✨ AIテスト生成結果 ({used_eng}):\n{text}\n")
+        messagebox.showinfo(f"AIテスト生成成功 ({used_eng})", f"生成されたポスト内容（{len(text)}文字）:\n\n{text}")
 
     def add_theme_sheet(self):
         ex_path = self._get_current_theme_excel_path()
@@ -1489,21 +2582,26 @@ class XBotControlPanel:
         self.post_text_widget.insert("1.0", t.get("text", ""))
         self.post_ptime_var.set(t.get("post_time", ""))
         self.post_img_var.set(t.get("image", ""))
-        st_val = t.get("status") or "pending"
-        self.post_status_var.set(st_val if st_val in ("pending", "posted", "skipped") else "pending")
+        if self._is_current_ai_sheet:
+            st_val = t.get("status") or "有効"
+            self.post_status_var.set("無効" if st_val in ("無効", "skipped", "failed") else "有効")
+        else:
+            st_val = t.get("status") or "pending"
+            self.post_status_var.set(st_val if st_val in ("pending", "posted", "skipped") else "pending")
 
     def add_post_row(self):
         text = self.post_text_widget.get("1.0", tk.END).strip()
         if not text:
-            messagebox.showwarning("入力確認", "ツイート文章を入力してください。")
+            messagebox.showwarning("入力確認", "文章またはプロンプトを入力してください。")
             return
+        default_st = "有効" if self._is_current_ai_sheet else "pending"
         tweets = list(self._theme_tweets_cache)
         tweets.append({
             "no": len(tweets) + 1,
             "text": text,
             "post_time": self.post_ptime_var.get().strip(),
             "image": self.post_img_var.get().strip(),
-            "status": self.post_status_var.get().strip() or "pending",
+            "status": self.post_status_var.get().strip() or default_st,
             "posted_at": "",
         })
         self._save_theme_sheet_back(self._collect_theme_settings_from_ui(), tweets)
@@ -1514,17 +2612,19 @@ class XBotControlPanel:
             return
         text = self.post_text_widget.get("1.0", tk.END).strip()
         if not text:
-            messagebox.showwarning("入力確認", "ツイート文章を入力してください。")
+            messagebox.showwarning("入力確認", "文章またはプロンプトを入力してください。")
             return
         tweets = list(self._theme_tweets_cache)
         old = tweets[self._selected_post_index]
+        default_st = "有効" if self._is_current_ai_sheet else "pending"
+        new_st = self.post_status_var.get().strip() or default_st
         tweets[self._selected_post_index] = {
             "no": old.get("no") or (self._selected_post_index + 1),
             "text": text,
             "post_time": self.post_ptime_var.get().strip(),
             "image": self.post_img_var.get().strip(),
-            "status": self.post_status_var.get().strip() or "pending",
-            "posted_at": "" if (self.post_status_var.get().strip() == "pending") else old.get("posted_at", ""),
+            "status": new_st,
+            "posted_at": "" if (not self._is_current_ai_sheet and new_st == "pending") else old.get("posted_at", ""),
         }
         self._save_theme_sheet_back(self._collect_theme_settings_from_ui(), tweets)
 
@@ -1607,7 +2707,21 @@ class XBotControlPanel:
         tk.Button(
             right, text="🌐 このプロファイルで Chrome を開く", command=self.launch_chrome_for_profile,
             font=("Yu Gothic UI", 10, "bold"), bg="#0284c7", fg="#ffffff", activebackground="#0ea5e9", relief=tk.FLAT, pady=10, cursor="hand2",
-        ).pack(fill=tk.X, pady=(0, 10))
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        tk.Button(
+            right, text="🤖 AI専用固定窓を開く (_AI_DEDICATED_WINDOW)", command=self.launch_ai_fixed_window,
+            font=("Yu Gothic UI", 9, "bold"), bg="#6d28d9", fg="#f5f3ff", activebackground="#7c3aed", relief=tk.FLAT, pady=8, cursor="hand2",
+        ).pack(fill=tk.X, pady=(0, 6))
+        tk.Label(
+            right,
+            text="※ AI専用窓は固定ウィンドウとして常時分離維持され、Xアカウント用ブラウザと混ざりません。",
+            font=("Yu Gothic UI", 8),
+            fg="#c4b5fd",
+            bg="#1e293b",
+            wraplength=320,
+            justify="left",
+        ).pack(anchor="w")
 
     # --------------------------------------------------
     # Tab 4: アカウント情報・Excel一覧
@@ -1659,6 +2773,7 @@ class XBotControlPanel:
 
         tk.Button(form, text="＋ 追加/上書き", command=self.save_account_row, font=("Yu Gothic UI", 9, "bold"), bg="#2563eb", fg="#ffffff", relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.LEFT, padx=(0, 5))
         tk.Button(form, text="📄 Excel作成", command=lambda: self.create_new_account_excel(self.acc_id_var.get().strip()), font=("Yu Gothic UI", 9, "bold"), bg="#059669", fg="#ffffff", relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.LEFT, padx=(0, 5))
+        tk.Button(form, text="🤖 AIポスト作成", command=self.create_ai_post_for_selected_account, font=("Yu Gothic UI", 9, "bold"), bg="#7c3aed", fg="#ffffff", relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.LEFT, padx=(0, 5))
         tk.Button(form, text="削除", command=self.delete_account_row, font=("Yu Gothic UI", 9, "bold"), bg="#7f1d1d", fg="#fecaca", relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side=tk.LEFT)
 
         bot_card = tk.Frame(container, bg="#1e293b", padx=12, pady=12, highlightthickness=1, highlightbackground="#334155")
@@ -1734,6 +2849,7 @@ class XBotControlPanel:
     def refresh_image_folders(self):
         if not hasattr(self, "img_folder_listbox"):
             return
+        self._dirty_tabs.discard("images")
         self.img_folder_listbox.delete(0, tk.END)
         folders = ["."]
         if os.path.isdir(self.images_root):
@@ -1918,6 +3034,7 @@ class XBotControlPanel:
     def refresh_log_file_list(self):
         if not hasattr(self, "log_source_combo"):
             return
+        self._dirty_tabs.discard("logs")
         items = ["(リアルタイム出力)"]
         if os.path.isdir(self.log_root):
             for fn in sorted(os.listdir(self.log_root)):
@@ -2038,18 +3155,29 @@ class XBotControlPanel:
         self.log_queue.put(line)
 
     def _poll_log_queue(self):
+        inserted = 0
+        max_batch = 200
+        is_rt = self.log_source_var.get() == "(リアルタイム出力)"
+        err_only = self.log_err_only_var.get()
         try:
-            while True:
+            while inserted < max_batch:
                 line = self.log_queue.get_nowait()
-                if self.log_source_var.get() == "(リアルタイム出力)":
-                    if self.log_err_only_var.get():
-                        if not any(k in line for k in ("[ERROR]", "[CRITICAL]", "[WARNING]", "エラー", "凍結", "⚠️", "❌")):
-                            continue
+                if is_rt:
+                    if err_only and not any(k in line for k in ("[ERROR]", "[CRITICAL]", "[WARNING]", "エラー", "凍結", "⚠️", "❌")):
+                        continue
                     self._insert_colored_log_line(line)
-                    self.log_text.see(tk.END)
+                    inserted += 1
         except queue.Empty:
             pass
-        self.root.after(150, self._poll_log_queue)
+        if inserted > 0:
+            try:
+                end_line = int(self.log_text.index("end-1c").split(".")[0])
+                if end_line > 3000:
+                    self.log_text.delete("1.0", f"{end_line - 2500}.0")
+            except Exception:
+                pass
+            self.log_text.see(tk.END)
+        self.root.after(120, self._poll_log_queue)
 
     def open_subfolder(self, folder_name: str):
         target = os.path.join(self.app_dir, folder_name)
@@ -2059,25 +3187,76 @@ class XBotControlPanel:
             pass
         self.open_path(target)
 
+    def _status_poll_worker(self):
+        """重いファイル・ローカルHTTPポート確認はすべてバックグラウンドスレッドで実行しGUIフリーズを完全に防ぐ"""
+        status_path = os.path.join(self.app_dir, "bot_status.json")
+        while not self._closing.is_set():
+            try:
+                ext_alive = check_any_bot_running_fast(self.app_dir)
+                ai_alive = ai_post_engine.is_ai_window_alive() if HAS_AI_ENGINE else False
+                if os.path.exists(status_path):
+                    mtime = os.path.getmtime(status_path)
+                    if mtime != self._bot_status_mtime:
+                        self._bot_status_mtime = mtime
+                        parsed = read_json_safe(status_path, {})
+                        if isinstance(parsed, dict):
+                            self._bot_status_cache = parsed
+                else:
+                    self._bot_status_mtime = -1.0
+                    self._bot_status_cache = {}
+                snap = {
+                    "ext_alive": ext_alive,
+                    "ai_alive": ai_alive,
+                    "status_json": dict(self._bot_status_cache),
+                }
+                with self._status_snapshot_lock:
+                    self._latest_status_snapshot = snap
+                    self._last_ai_alive = ai_alive
+            except Exception:
+                pass
+            for _ in range(8):
+                if self._closing.is_set():
+                    return
+                time.sleep(0.25)
+
     def _update_status_badge(self):
         internal_alive = self.bot_proc is not None and self.bot_proc.poll() is None
+        with self._status_snapshot_lock:
+            snap = self._latest_status_snapshot
+
         if internal_alive:
             self.external_running = True
-            self.status_badge.config(text="● ボット稼働中 (GUI監視)", fg="#bbf7d0", bg="#065f46")
+            badge_state = ("● ボット稼働中 (GUI監視)", "#bbf7d0", "#065f46")
         else:
             if self.bot_proc is not None:
                 self.bot_proc = None
-            ext = check_any_bot_running_fast(self.app_dir)
+            ext = bool(snap["ext_alive"]) if snap is not None else self.external_running
             self.external_running = ext
             if ext:
-                self.status_badge.config(text="● ボット稼働中 (外部起動)", fg="#fde68a", bg="#92400e")
+                badge_state = ("● ボット稼働中 (外部起動)", "#fde68a", "#92400e")
             else:
-                self.status_badge.config(text="● 停止中", fg="#cbd5e1", bg="#334155")
-        self._refresh_dashboard_countdowns_only()
+                badge_state = ("● 停止中", "#cbd5e1", "#334155")
+
+        if badge_state != self._last_badge_state:
+            self._last_badge_state = badge_state
+            self.status_badge.config(text=badge_state[0], fg=badge_state[1], bg=badge_state[2])
+
+        if HAS_AI_ENGINE and hasattr(self, "ai_win_badge"):
+            ai_alive = bool(snap["ai_alive"]) if snap is not None else self._last_ai_alive
+            if ai_alive != self._last_ai_badge_state:
+                self._last_ai_badge_state = ai_alive
+                if ai_alive:
+                    self.ai_win_badge.config(text="🤖 AI窓: 起動中(固定)", fg="#ddd6fe", bg="#6d28d9")
+                else:
+                    self.ai_win_badge.config(text="🤖 AI窓: 待機中", fg="#cbd5e1", bg="#312e81")
+
+        if snap is not None:
+            self._refresh_dashboard_countdowns_only(snap.get("status_json"))
 
     def _poll_bot_status(self):
-        self._update_status_badge()
-        self.root.after(1500, self._poll_bot_status)
+        if not self._closing.is_set():
+            self._update_status_badge()
+            self.root.after(1000, self._poll_bot_status)
 
     def _launch_bot_subprocess(self, cmd: list[str], start_banner: str, on_done=None):
         stop_flag = os.path.join(self.app_dir, "stop_bot.flag")
@@ -2229,8 +3408,10 @@ class XBotControlPanel:
     def refresh_profiles(self):
         if not hasattr(self, "profile_tree"):
             return
-        for iid in self.profile_tree.get_children():
-            self.profile_tree.delete(iid)
+        self._dirty_tabs.discard("profiles")
+        children = self.profile_tree.get_children()
+        if children:
+            self.profile_tree.delete(*children)
         if not os.path.isdir(self.sessions_root):
             return
         sess_status = read_json_safe(os.path.join(self.app_dir, "session_status.json"), {})
@@ -2238,6 +3419,13 @@ class XBotControlPanel:
             sess_status = {}
         for entry in sorted(os.listdir(self.sessions_root)):
             if os.path.isdir(os.path.join(self.sessions_root, entry)):
+                if HAS_AI_ENGINE and entry == ai_post_engine.AI_WINDOW_PROFILE_NAME:
+                    alive = self._last_ai_alive
+                    self.profile_tree.insert(
+                        "", tk.END,
+                        values=(entry, "🤖 AI専用固定窓(起動中)" if alive else "🤖 AI専用固定窓(待機)", f"CDP:{ai_post_engine.AI_WINDOW_CDP_PORT}")
+                    )
+                    continue
                 cid = entry.lstrip("_").lower()
                 st_obj = sess_status.get(cid, {})
                 st_txt = st_obj.get("status", "未チェック") if isinstance(st_obj, dict) else "未チェック"
@@ -2263,6 +3451,9 @@ class XBotControlPanel:
         return os.path.abspath(exact_dir), False
 
     def _spawn_manual_chrome(self, clean_name: str):
+        if HAS_AI_ENGINE and clean_name == ai_post_engine.AI_WINDOW_PROFILE_NAME:
+            self.launch_ai_fixed_window()
+            return
         chrome_exe = find_chrome_executable()
         if not chrome_exe:
             messagebox.showerror("エラー", "Google Chrome が見つかりませんでした。")
@@ -2277,7 +3468,7 @@ class XBotControlPanel:
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
             )
         try:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 [chrome_exe, f"--user-data-dir={profile_dir}"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -2285,6 +3476,7 @@ class XBotControlPanel:
                 close_fds=True,
                 creationflags=creationflags,
             )
+            self._spawned_chrome_procs.append(proc)
             msg = "既存プロファイル" if existed else "新規プロファイル"
             self.append_log(f"🌐 [{clean_name}] ({msg}) を独立した手動編集用Chromeで開きました。\n")
         except Exception as e:
@@ -2403,8 +3595,10 @@ class XBotControlPanel:
     def refresh_accounts(self):
         if not hasattr(self, "acc_tree"):
             return
-        for item in self.acc_tree.get_children():
-            self.acc_tree.delete(item)
+        self._dirty_tabs.discard("accounts")
+        children = self.acc_tree.get_children()
+        if children:
+            self.acc_tree.delete(*children)
         if not HAS_OPENPYXL:
             return
         acc_path = os.path.join(self.app_dir, "アカウント情報.xlsx")
@@ -2412,23 +3606,30 @@ class XBotControlPanel:
             return
         paused = load_paused_set(self.app_dir)
         suspended = {e["clean_id"] for e in load_suspended_entries(self.app_dir)}
+        wb = None
         try:
-            wb = openpyxl.load_workbook(acc_path, data_only=True)
+            wb = openpyxl.load_workbook(acc_path, data_only=True, read_only=True)
             ws = wb["アカウント情報"] if "アカウント情報" in wb.sheetnames else wb.active
-            for r in range(2, ws.max_row + 1):
-                uid = str(ws.cell(r, 1).value or "").strip()
-                pw = str(ws.cell(r, 2).value or "").strip()
-                nm = str(ws.cell(r, 3).value or "").strip()
-                tok = str(ws.cell(r, 4).value or "").strip()
+            for r_idx, row in enumerate(ws.iter_rows(min_row=2, max_col=4, values_only=True), start=2):
+                uid = str(row[0] or "").strip() if len(row) > 0 else ""
+                pw = str(row[1] or "").strip() if len(row) > 1 else ""
+                nm = str(row[2] or "").strip() if len(row) > 2 else ""
+                tok = str(row[3] or "").strip() if len(row) > 3 else ""
                 if not uid and not nm:
                     continue
                 clean_id = sanitize_profile_name(uid).lower()
                 state = "🚫除外" if clean_id in suspended else ("⏸休止" if clean_id in paused else "🟢稼働")
                 masked_pw = "●" * min(len(pw), 8) if pw else ""
                 ex_name = self._find_account_excel_name(uid)
-                self.acc_tree.insert("", tk.END, values=(uid, masked_pw, nm, tok[:18] + ("..." if len(tok) > 18 else ""), state, ex_name), tags=(str(r),))
+                self.acc_tree.insert("", tk.END, values=(uid, masked_pw, nm, tok[:18] + ("..." if len(tok) > 18 else ""), state, ex_name), tags=(str(r_idx),))
         except Exception as e:
             self.append_log(f"⚠️ アカウント情報.xlsx 読込エラー: {e}\n")
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
 
     def on_select_account(self, _event=None):
         sel = self.acc_tree.selection()
@@ -2441,17 +3642,25 @@ class XBotControlPanel:
         self.acc_id_var.set(uid)
         self.profile_name_var.set(uid.lstrip("@"))
         acc_path = os.path.join(self.app_dir, "アカウント情報.xlsx")
+        wb = None
         try:
-            wb = openpyxl.load_workbook(acc_path, data_only=True)
+            wb = openpyxl.load_workbook(acc_path, data_only=True, read_only=True)
             ws = wb["アカウント情報"] if "アカウント情報" in wb.sheetnames else wb.active
-            for r in range(2, ws.max_row + 1):
-                if str(ws.cell(r, 1).value or "").strip() == uid:
-                    self.acc_pw_var.set(str(ws.cell(r, 2).value or "").strip())
-                    self.acc_name_var.set(str(ws.cell(r, 3).value or "").strip())
-                    self.acc_tok_var.set(str(ws.cell(r, 4).value or "").strip())
+            for row in ws.iter_rows(min_row=2, max_col=4, values_only=True):
+                c_uid = str(row[0] or "").strip() if len(row) > 0 else ""
+                if c_uid == uid:
+                    self.acc_pw_var.set(str(row[1] or "").strip() if len(row) > 1 else "")
+                    self.acc_name_var.set(str(row[2] or "").strip() if len(row) > 2 else "")
+                    self.acc_tok_var.set(str(row[3] or "").strip() if len(row) > 3 else "")
                     break
         except Exception:
             pass
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
 
     def save_account_row(self):
         if not HAS_OPENPYXL:
@@ -2578,25 +3787,70 @@ class XBotControlPanel:
         except Exception as e:
             messagebox.showerror("エラー", str(e))
 
-    def on_close(self):
+    def _perform_full_exit_cleanup(self):
+        if self._exit_cleaned:
+            return
+        self._exit_cleaned = True
+        self._closing.set()
+        request_graceful_stop(self.app_dir)
+
         if self.bot_proc is not None and self.bot_proc.poll() is None:
-            ans = messagebox.askyesnocancel(
-                "終了確認",
-                "自動投稿ボットが稼働中です。\nボットも停止してコントロールパネルを閉じますか？\n\n「はい」= ボットを停止して終了\n「いいえ」= ボットを動かしたままGUIだけ閉じる",
-            )
-            if ans is None:
-                return
-            if ans is True:
-                request_graceful_stop(self.app_dir)
+            try:
+                self.bot_proc.wait(timeout=1.5)
+            except Exception:
                 try:
-                    self.bot_proc.wait(timeout=3)
+                    _kill_pid_tree(self.bot_proc.pid)
                 except Exception:
+                    pass
+                if self.bot_proc.poll() is None:
                     try:
                         self.bot_proc.terminate()
+                        self.bot_proc.wait(timeout=1.5)
                     except Exception:
-                        pass
-                kill_external_bots_on_windows()
-        self.root.destroy()
+                        try:
+                            self.bot_proc.kill()
+                        except Exception:
+                            pass
+
+        kill_external_bots_on_windows()
+        close_all_session_browsers(self.app_dir, self.sessions_root, self._spawned_chrome_procs)
+
+        for fp in ("stop_bot.flag", "bot_running.pid", "bot_active_profile.txt"):
+            p = os.path.join(self.app_dir, fp)
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+    def _atexit_cleanup(self):
+        try:
+            self._perform_full_exit_cleanup()
+        except Exception:
+            pass
+
+    def on_close(self):
+        bot_alive = (self.bot_proc is not None and self.bot_proc.poll() is None) or check_any_bot_running_fast(self.app_dir)
+        if bot_alive:
+            ans = messagebox.askyesno(
+                "終了確認",
+                "自動投稿ボットが稼働中です。\nボットと開いているAI専用・アカウント用ウィンドウをすべて閉じて終了しますか？",
+            )
+            if not ans:
+                return
+
+        try:
+            self.root.withdraw()
+            self.root.update_idletasks()
+        except Exception:
+            pass
+
+        self._perform_full_exit_cleanup()
+
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
 
 def main():

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { AccountConfig, BotOperationSettings, DmTargetItem } from '../types';
 import autoTweetPlaywrightRaw from '../../auto_tweet_playwright.py?raw';
+import aiPostEngineRaw from '../../ai_post_engine.py?raw';
 import xBotGuiPyRaw from '../../x_bot_gui.py?raw';
 import xBotGuiVbsRaw from '../../X_BOT_GUI.vbs?raw';
 import stopBotVbsRaw from '../../STOP_BOT.vbs?raw';
@@ -22,7 +23,7 @@ import updatePs1Raw from '../../update.ps1?raw';
 import updateThemesExcelRaw from '../../update_themes_excel.py?raw';
 import { BROWSER_REQUIREMENTS, DEFAULT_SETTINGS } from '../data/defaultData';
 import { generatePythonProjectZip } from '../utils/zipHelper';
-import { downloadAccountExcel } from '../utils/excelHelper';
+import { downloadAccountMultiTabExcel } from '../utils/excelHelper';
 
 interface PythonExporterProps {
   accounts: AccountConfig[];
@@ -36,7 +37,7 @@ export const PythonExporter: React.FC<PythonExporterProps> = ({
   dmTargets = [],
 }) => {
   const [activeFile, setActiveFile] = useState<
-    'guivbs' | 'stopvbs' | 'guipy' | 'playwright' | 'updatethemes' | 'updateps1' | 'settingsjson' | 'json' | 'req'
+    'guivbs' | 'stopvbs' | 'guipy' | 'playwright' | 'aiengine' | 'updatethemes' | 'updateps1' | 'settingsjson' | 'json' | 'req'
   >('guivbs');
   const [copied, setCopied] = useState(false);
   const [isZipping, setIsZipping] = useState(false);
@@ -73,6 +74,8 @@ export const PythonExporter: React.FC<PythonExporterProps> = ({
         return xBotGuiPyRaw;
       case 'playwright':
         return autoTweetPlaywrightRaw;
+      case 'aiengine':
+        return aiPostEngineRaw;
       case 'updatethemes':
         return updateThemesExcelRaw;
       case 'updateps1':
@@ -220,6 +223,17 @@ export const PythonExporter: React.FC<PythonExporterProps> = ({
               auto_tweet_playwright.py
             </button>
             <button
+              onClick={() => setActiveFile('aiengine')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-mono transition cursor-pointer ${
+                activeFile === 'aiengine'
+                  ? 'bg-neutral-800 text-violet-400 border border-neutral-700 shadow-sm font-semibold'
+                  : 'text-neutral-400 hover:text-white'
+              }`}
+            >
+              <Cpu className="w-3.5 h-3.5 text-violet-400" />
+              ai_post_engine.py
+            </button>
+            <button
               onClick={() => setActiveFile('updatethemes')}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-mono transition cursor-pointer ${
                 activeFile === 'updatethemes'
@@ -298,7 +312,7 @@ export const PythonExporter: React.FC<PythonExporterProps> = ({
           {accounts.map((acc) => (
             <button
               key={acc.id}
-              onClick={() => downloadAccountExcel(acc.tweets, acc.excelFileName)}
+              onClick={() => downloadAccountMultiTabExcel(acc, acc.excelFileName)}
               className="flex items-center justify-between p-3 rounded-lg bg-neutral-950/60 border border-neutral-800 hover:border-neutral-700 text-left transition cursor-pointer group"
             >
               <div className="min-w-0">

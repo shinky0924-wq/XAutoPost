@@ -8,9 +8,32 @@ export interface TweetItem {
   error_message?: string;
 }
 
+export const AI_ENGINES = [
+  'duckai',
+  'talkai',
+  'deepai',
+  'venice',
+  'groq',
+  'gemini',
+  'chatgpt',
+  'grok',
+  'claude',
+  'copilot',
+  'perplexity',
+  'deepseek',
+  'qwen',
+  'mistral',
+  'openrouter',
+  'ollama',
+  'lmstudio',
+  'chrome_builtin',
+] as const;
+
+export type AiEngine = (typeof AI_ENGINES)[number];
+
 export interface ThemeSheet {
   id: string;
-  name: string; // e.g. "テーマ1", "お知らせ"
+  name: string; // e.g. "テーマ1", "お知らせ", "AIポスト"
   activeTimeRange: string; // e.g. "0:00-0:00"
   weekdays: string; // e.g. "毎日", "平日", "月水金"
   intervalRange: string; // e.g. "120~360分"
@@ -18,6 +41,22 @@ export interface ThemeSheet {
   isActive: boolean; // true: 有効, false: 無効
   memo?: string;
   tweets: TweetItem[];
+  // AIポスト専用設定（固定ポストとは完全分離）
+  isAiPost?: boolean;
+  aiEngine?: string; // 単体またはカンマ区切り複数指定 (例: "groq, gemini, duckai")
+  aiModel?: string; // 空欄=既定モデル自動 / カンマ区切り複数可
+  aiFallback?: string; // 空欄=自動切替 / off=切替なし / カンマ区切り複数可
+  aiWindowLink?: '1' | '0'; // 1=ON / 0=OFF
+  aiApiOrUrl?: string; // APIキー / 接続URL (カンマ区切り複数可)
+  // AIプロンプト構成項目（AIへは【項目名】付き・読みやすい順番で送信）
+  aiPersona?: string;
+  aiTargetAudience?: string;
+  aiPostGoal?: string;
+  aiToneRules?: string;
+  aiMainPrompt?: string;
+  aiExamples?: string;
+  aiNgRules?: string;
+  aiOutputRules?: string;
 }
 
 export interface AccountConfig {

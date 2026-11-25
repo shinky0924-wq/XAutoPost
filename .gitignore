@@ -23,3 +23,4 @@ bot_active_profile.txt
 bot_status.json
 session_status.json
 paused_accounts.json
+.aistudio/

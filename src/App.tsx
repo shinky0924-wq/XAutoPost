@@ -9,11 +9,56 @@ import { ColabRunner } from './components/ColabRunner';
 import { AccountConfig, TweetItem, BotOperationSettings, DmTargetItem } from './types';
 import { DEFAULT_ACCOUNTS, DEFAULT_SETTINGS, DEFAULT_DM_TARGETS } from './data/defaultData';
 import { generatePythonProjectZip } from './utils/zipHelper';
+import { AI_PROMPT_PROFILE_DEFS, createDefaultAiTheme, getAccountThemes } from './utils/excelHelper';
 import { FileSpreadsheet, Play, Code2, KeyRound, Cloud } from 'lucide-react';
 
 const STORAGE_KEY = 'x_auto_tweet_accounts_v1';
 const SETTINGS_STORAGE_KEY = 'x_auto_tweet_settings_v1';
 const DM_TARGETS_STORAGE_KEY = 'x_auto_tweet_dmtargets_v1';
+const AI_SHEET_MIGRATION_KEY = 'x_auto_tweet_ai_sheet_seeded_v1';
+
+function backfillAiPromptFields(list: AccountConfig[]): AccountConfig[] {
+  return list.map((acc) => {
+    if (!acc.themes || acc.themes.length === 0) return acc;
+    let changed = false;
+    const nextThemes = acc.themes.map((th) => {
+      if (!th.isAiPost && !th.name.toLowerCase().startsWith('aiポスト')) return th;
+      if (th.aiPersona !== undefined && th.aiTargetAudience !== undefined && th.aiPostGoal !== undefined) {
+        return th;
+      }
+      changed = true;
+      return {
+        ...th,
+        isAiPost: true,
+        aiPersona: th.aiPersona ?? AI_PROMPT_PROFILE_DEFS[0].defaultValue,
+        aiTargetAudience: th.aiTargetAudience ?? AI_PROMPT_PROFILE_DEFS[1].defaultValue,
+        aiPostGoal: th.aiPostGoal ?? AI_PROMPT_PROFILE_DEFS[2].defaultValue,
+        aiToneRules: th.aiToneRules ?? AI_PROMPT_PROFILE_DEFS[3].defaultValue,
+        aiMainPrompt: th.aiMainPrompt ?? AI_PROMPT_PROFILE_DEFS[4].defaultValue,
+        aiExamples: th.aiExamples ?? AI_PROMPT_PROFILE_DEFS[5].defaultValue,
+        aiNgRules: th.aiNgRules ?? AI_PROMPT_PROFILE_DEFS[6].defaultValue,
+        aiOutputRules: th.aiOutputRules ?? AI_PROMPT_PROFILE_DEFS[7].defaultValue,
+      };
+    });
+    return changed ? { ...acc, themes: nextThemes } : acc;
+  });
+}
+
+function ensureAiSheetForAccounts(list: AccountConfig[]): AccountConfig[] {
+  return backfillAiPromptFields(
+    list.map((acc) => {
+      const curThemes = getAccountThemes(acc);
+      const hasAi = curThemes.some((t) => t.isAiPost || t.name.toLowerCase().startsWith('aiポスト'));
+      if (hasAi) {
+        return acc.themes && acc.themes.length > 0 ? acc : { ...acc, themes: curThemes };
+      }
+      return {
+        ...acc,
+        themes: [...curThemes, createDefaultAiTheme(acc.name || acc.handle)],
+      };
+    })
+  );
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<'accounts' | 'simulator' | 'code' | 'guide' | 'colab'>('accounts');
@@ -25,13 +70,18 @@ export default function App() {
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
+          const alreadySeeded = localStorage.getItem(AI_SHEET_MIGRATION_KEY) === '1';
+          if (!alreadySeeded) {
+            localStorage.setItem(AI_SHEET_MIGRATION_KEY, '1');
+            return ensureAiSheetForAccounts(parsed);
+          }
+          return backfillAiPromptFields(parsed);
         }
       }
     } catch (e) {
       console.warn('Failed to parse saved accounts, using defaults', e);
     }
-    return DEFAULT_ACCOUNTS;
+    return ensureAiSheetForAccounts(DEFAULT_ACCOUNTS);
   });
 
   // Load operation settings (Proposal 1 & Proposal 2)
@@ -149,6 +199,7 @@ export default function App() {
             },
           ],
         },
+        createDefaultAiTheme(`新規アカウント #${newIdx}`),
       ],
     };
     setAccounts((prev) => [...prev, newAcc]);

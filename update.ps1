@@ -1,4 +1,4 @@
-﻿# ========================================================
+# ========================================================
 # X_AutoTweetBot 最新バージョン自動ビルド＆上書きアップデートスクリプト
 # ========================================================
 
@@ -166,7 +166,7 @@ if ($portableDir) {
     }
 
     # 必要な最小限の実行・GUIファイルのみ配置（START_ROTATION.vbs等の重複・不要ファイルは生成しない）
-    foreach ($helperFile in @("auto_tweet_playwright.py", "update_themes_excel.py", "x_bot_gui.py", "X_BOT_GUI.vbs", "STOP_BOT.vbs")) {
+    foreach ($helperFile in @("auto_tweet_playwright.py", "ai_post_engine.py", "update_themes_excel.py", "x_bot_gui.py", "X_BOT_GUI.vbs", "STOP_BOT.vbs")) {
         if (Test-Path $helperFile) {
             Copy-Item $helperFile -Destination (Join-Path $portableDir $helperFile) -Force
         }
@@ -208,7 +208,7 @@ Write-Host "========================================================" -Foregroun
 Write-Host "【アップデート完了】最新機能・スッキリ構成へ更新しました！" -ForegroundColor Green
 Write-Host "1. 【アカウント別ログ】log/<アカウント名>.log にアカウント単位で自動保存" -ForegroundColor Yellow
 Write-Host "2. 【アカウント別スクショ】screenshots/<アカウント名>/ に投稿・エラー画面を保存" -ForegroundColor Yellow
-Write-Host "3. 【不要ファイル削除】X_BOT_GUI.vbs と STOP_BOT.vbs に集約（START_ROTATION.vbs等なし）" -ForegroundColor Yellow
+Write-Host "3. 【AIポスト完全分離】18種AIエンジン＆固定AI窓(_AI_DEDICATED_WINDOW)に対応" -ForegroundColor Cyan
 Write-Host "4. 【テーマ管理＆時間フィルタ】各シート1〜2行目に設定、時間外ポストは即スキップ" -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Green
 Write-Host ""

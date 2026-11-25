@@ -1,9 +1,84 @@
 import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
-import { AccountConfig, TweetItem, ThemeSheet, DmTargetItem } from '../types';
+import { AccountConfig, AiEngine, AI_ENGINES, TweetItem, ThemeSheet, DmTargetItem } from '../types';
 
 export const DEFAULT_THEME_MEMO =
   '投稿モード: 0=上から順 / 1=ランダム (数字だけでもOK) ｜ 下のシートを追加・複製するとテーマ別に管理できます';
+
+export const DEFAULT_AI_MEMO =
+  '例: フレンドリーで共感されやすい口調・絵文字1〜2個・ハッシュタグは1個まで（カンマ区切りでエンジン・モデル・API複数指定＆失敗時自動切替に対応）';
+
+export const AI_ENGINE_LIST_GUIDE =
+  '【ログイン不要(優先): duckai / talkai / deepai / venice】｜【API・要ログイン(14種): groq / gemini / chatgpt / grok / claude / copilot / perplexity / deepseek / qwen / mistral / openrouter / ollama / lmstudio / chrome_builtin】\n' +
+  '【カンマ(,)複数指定・自動切替】例) エンジン: duckai, talkai, deepai ／ モデル: 既定自動 ／ 失敗時はログイン不要サイト優先で自動切替';
+
+export const AI_PROMPT_PROFILE_DEFS = [
+  {
+    key: 'aiPersona',
+    label: 'キャラ設定',
+    bgHex: '#EDE9FE',
+    argb: 'FFEDE9FE',
+    defaultValue: 'あなたはX(Twitter)で役立つ発信をする親しみやすく魅力的なユーザーです。',
+    description: '年齢層・立場・発信ジャンル・運用目的など、アカウントの人物像を設定します（空欄で省略可）',
+  },
+  {
+    key: 'aiTargetAudience',
+    label: 'ターゲット層',
+    bgHex: '#E0F2FE',
+    argb: 'FFE0F2FE',
+    defaultValue: '日々の暮らしや仕事を少し良くしたいと思っている20〜40代のユーザー。小さな悩みや気づきに共感しやすい層。',
+    description: '「誰に届けるか」の指定です。発信側の「キャラ設定」とは別に、読者の属性・悩み・興味関心をAIに伝えます（空欄で省略可）',
+  },
+  {
+    key: 'aiPostGoal',
+    label: '投稿の目的',
+    bgHex: '#ECFCCB',
+    argb: 'FFECFCCB',
+    defaultValue: '読者の共感や「なるほど」を引き出し、いいね・保存・プロフィール閲覧やリプライにつなげること。',
+    description: 'プロフィール画面への誘導、リンクのクリック、リプライの獲得など、読者に最終的にどう行動してほしいかの着地点です（空欄で省略可）',
+  },
+  {
+    key: 'aiToneRules',
+    label: '口調・文体ルール',
+    bgHex: '#FEF3C7',
+    argb: 'FFFEF3C7',
+    defaultValue: '一人称は使わず自然なです・ます調で、親しみやすく柔らかい文体にしてください。絵文字は文末に0〜1個まで、感嘆符（！）の連続は控えてください。',
+    description: '一人称・敬語/タメ口・絵文字や記号の癖など、文章のトーンと口調を指定します（空欄で省略可）',
+  },
+  {
+    key: 'aiMainPrompt',
+    label: 'プロンプト',
+    bgHex: '#EFF6FF',
+    argb: 'FFEFF6FF',
+    defaultValue: 'ターゲット層の悩みや関心に寄り添った、思わず共感や保存をしたくなる自然な日本語のXポストを作成してください。ハッシュタグや絵文字の多用は控えてください。',
+    description: '内容の作り方・文字数目安など具体的な作成指示を記述してください（改行を保持したままAIへ送信されます）',
+  },
+  {
+    key: 'aiExamples',
+    label: 'お手本サンプル',
+    bgHex: '#FCE7F3',
+    argb: 'FFFCE7F3',
+    defaultValue:
+      '例1: 朝のたった5分で今日やることを3つだけ書き出すようにしたら、1日の焦りが驚くほど減りました。全部完璧にやろうとしない方が案外うまくいきますよね✨\n例2: 「あとでやろう」はだいたい忘れるので、2分で終わることはその場で片付けるようにしています。小さなストレスが溜まらなくておすすめです。',
+    description: 'このアカウントらしい理想の投稿例を2〜3個記述してください。AIがトーンと距離感の参考にします（空欄で省略可）',
+  },
+  {
+    key: 'aiNgRules',
+    label: 'NGルール',
+    bgHex: '#FEE2E2',
+    argb: 'FFFEE2E2',
+    defaultValue: '・「素晴らしいですね！」「応援しています！」などの定型的なお世辞やAIっぽい表現は禁止\n・宣伝・営業・勧誘・過度なハッシュタグ（#）は禁止',
+    description: '禁止ワード・AIっぽい定型句の禁止・避ける話題など、アカウント別のNGルールを記述してください（空欄で省略可）',
+  },
+  {
+    key: 'aiOutputRules',
+    label: '出力ルール',
+    bgHex: '#ECFDF5',
+    argb: 'FFECFDF5',
+    defaultValue: '※出力は投稿するメッセージ本文のみ（140文字以内）で返してください。挨拶や前置き（例：「了解しました」「投稿案:」）や引用符などの余計な注釈は一切含めないでください。',
+    description: '本文のみ出力・前置きや「」禁止・文字数上限などの最終整形ルールです（空欄で省略可）',
+  },
+] as const;
 
 const TEMPLATE_MAX_ROW = 200;
 
@@ -20,6 +95,42 @@ function triggerBlobDownload(bytes: Uint8Array, fileName: string) {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+export function createDefaultAiTheme(accountName = ''): ThemeSheet {
+  return {
+    id: `ai-theme-default-${Math.random().toString(36).slice(2, 7)}`,
+    name: 'AIポスト',
+    activeTimeRange: '0:00-0:00',
+    weekdays: '毎日',
+    intervalRange: '120~360分',
+    tweetOrderMode: 1,
+    isActive: false,
+    memo: DEFAULT_AI_MEMO,
+    isAiPost: true,
+    aiEngine: 'duckai',
+    aiModel: '',
+    aiFallback: '',
+    aiWindowLink: '1',
+    aiApiOrUrl: '',
+    aiPersona: AI_PROMPT_PROFILE_DEFS[0].defaultValue,
+    aiTargetAudience: AI_PROMPT_PROFILE_DEFS[1].defaultValue,
+    aiPostGoal: AI_PROMPT_PROFILE_DEFS[2].defaultValue,
+    aiToneRules: AI_PROMPT_PROFILE_DEFS[3].defaultValue,
+    aiMainPrompt: AI_PROMPT_PROFILE_DEFS[4].defaultValue,
+    aiExamples: AI_PROMPT_PROFILE_DEFS[5].defaultValue,
+    aiNgRules: AI_PROMPT_PROFILE_DEFS[6].defaultValue,
+    aiOutputRules: AI_PROMPT_PROFILE_DEFS[7].defaultValue,
+    tweets: [
+      {
+        id: 1,
+        text: `${accountName ? `${accountName} 向け: ` : ''}日々の小さな気づきや共感できるテーマで自然なXポストを作成`,
+        post_time: '',
+        image_path: '',
+        status: 'pending',
+      },
+    ],
+  };
 }
 
 /**
@@ -47,6 +158,7 @@ export function getAccountThemes(account: AccountConfig): ThemeSheet[] {
       memo: DEFAULT_THEME_MEMO,
       tweets: account.tweets || [],
     },
+    createDefaultAiTheme(account.name || account.handle),
   ];
 }
 
@@ -162,9 +274,412 @@ export async function parseAccountsInfoExcel(
 }
 
 /**
+ * 2A. AIポスト専用シートを紫系カラー＆削除耐性（200行書式＋条件付き書式）で書き込み
+ */
+function populateAiWorksheet(ws: ExcelJS.Worksheet, theme: ThemeSheet) {
+  const borderThinSlate: Partial<ExcelJS.Border> = { style: 'thin', color: { argb: 'FFCBD5E1' } };
+  const gridBorder: Partial<ExcelJS.Borders> = {
+    top: borderThinSlate,
+    left: borderThinSlate,
+    bottom: borderThinSlate,
+    right: borderThinSlate,
+  };
+  const hdrBorder: Partial<ExcelJS.Borders> = {
+    top: { style: 'medium', color: { argb: 'FF4C1D95' } },
+    left: { style: 'thin', color: { argb: 'FF7C3AED' } },
+    bottom: { style: 'thin', color: { argb: 'FFC4B5FD' } },
+    right: { style: 'thin', color: { argb: 'FF7C3AED' } },
+  };
+  const valBorder: Partial<ExcelJS.Borders> = {
+    top: { style: 'thin', color: { argb: 'FFC4B5FD' } },
+    left: { style: 'thin', color: { argb: 'FFC4B5FD' } },
+    bottom: { style: 'medium', color: { argb: 'FF4C1D95' } },
+    right: { style: 'thin', color: { argb: 'FFC4B5FD' } },
+  };
+
+  // Row 1: 基本スケジュールヘッダー
+  const r1 = ws.getRow(1);
+  r1.height = 26;
+  ['実行時間', '曜日', 'ポスト間隔', '有効/無効', 'メモ'].forEach((h, i) => {
+    const c = r1.getCell(i + 1);
+    c.value = h;
+    c.font = { name: 'Yu Gothic UI', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4C1D95' } };
+    c.alignment = { horizontal: 'center', vertical: 'middle' };
+    c.border = hdrBorder;
+  });
+
+  // Row 2: 基本スケジュール値
+  const r2 = ws.getRow(2);
+  r2.height = 34;
+  [
+    theme.activeTimeRange || '0:00-0:00',
+    theme.weekdays || '毎日',
+    theme.intervalRange || '120~360分',
+    theme.isActive ? '有効' : '無効',
+    theme.memo || DEFAULT_AI_MEMO,
+  ].forEach((val, i) => {
+    const c = r2.getCell(i + 1);
+    c.value = val;
+    c.border = valBorder;
+    if (i < 3) {
+      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF3E8FF' } };
+      c.font = { name: 'Yu Gothic UI', size: 11, bold: true, color: { argb: 'FF4C1D95' } };
+      c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    } else if (i === 3) {
+      c.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: theme.isActive ? 'FFDCFCE7' : 'FFFEE2E2' },
+      };
+      c.font = {
+        name: 'Yu Gothic UI',
+        size: 10,
+        bold: true,
+        color: { argb: theme.isActive ? 'FF15803D' : 'FFB91C1C' },
+      };
+      c.alignment = { horizontal: 'center', vertical: 'middle' };
+    } else {
+      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+      c.font = { name: 'Yu Gothic UI', size: 9, color: { argb: 'FF475569' } };
+      c.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+    }
+  });
+
+  // Row 3: AIエンジン設定ヘッダー
+  const r3 = ws.getRow(3);
+  r3.height = 28;
+  [
+    'AIエンジン',
+    'AIモデル名(空欄=既定モデル自動)',
+    'AIフォールバック候補(空欄=自動切替/off=切替なし)',
+    'AI専用ウィンドウ連携(1=ON/0=OFF)',
+    'AI APIキー / 接続URL',
+  ].forEach((h, i) => {
+    const c = r3.getCell(i + 1);
+    c.value = h;
+    c.font = { name: 'Yu Gothic UI', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF312E81' } };
+    c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    c.border = hdrBorder;
+  });
+
+  // Row 4: AIエンジン設定値
+  const r4 = ws.getRow(4);
+  r4.height = 30;
+  [
+    theme.aiEngine || 'duckai',
+    theme.aiModel || '',
+    theme.aiFallback || '',
+    theme.aiWindowLink === '0' ? '0' : '1',
+    theme.aiApiOrUrl || '',
+  ].forEach((val, i) => {
+    const c = r4.getCell(i + 1);
+    c.value = val;
+    c.border = valBorder;
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF2FF' } };
+    c.font = { name: 'Yu Gothic UI', size: 10, bold: true, color: { argb: 'FF312E81' } };
+    c.alignment = { horizontal: i === 4 ? 'left' : 'center', vertical: 'middle', wrapText: true };
+  });
+
+  // 入力支援ドロップダウン（カンマ複数入力を妨げないようエラー停止なし）
+  ws.getCell('A4').dataValidation = {
+    type: 'list',
+    allowBlank: true,
+    showErrorMessage: false,
+    errorStyle: 'information',
+    formulae: [`"${AI_ENGINES.join(',')}"`],
+  };
+  ws.getCell('D4').dataValidation = {
+    type: 'list',
+    allowBlank: true,
+    showErrorMessage: false,
+    errorStyle: 'information',
+    formulae: ['"1,0"'],
+  };
+
+  // Row 5: 利用可能AIエンジン18種＆カンマ複数指定ガイド
+  ws.mergeCells('A5:F5');
+  const r5 = ws.getRow(5);
+  r5.height = 42;
+  const gCell = r5.getCell(1);
+  gCell.value = AI_ENGINE_LIST_GUIDE;
+  gCell.font = { name: 'Yu Gothic UI', size: 9, bold: true, color: { argb: 'FF312E81' } };
+  gCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEDE9FE' } };
+  gCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+  for (let col = 1; col <= 6; col++) {
+    r5.getCell(col).border = {
+      top: { style: 'thin', color: { argb: 'FFC4B5FD' } },
+      left: { style: 'thin', color: { argb: 'FFC4B5FD' } },
+      bottom: { style: 'thin', color: { argb: 'FFC4B5FD' } },
+      right: { style: 'thin', color: { argb: 'FFC4B5FD' } },
+    };
+  }
+
+  // Row 6: AIプロンプト構成テーブルヘッダー（AIに【項目名】付きで順に送信）
+  const r6 = ws.getRow(6);
+  r6.height = 24;
+  ws.mergeCells('B6:C6');
+  ws.mergeCells('D6:F6');
+  const pHdrPairs: Array<[number, string]> = [
+    [1, 'プロンプト項目 (【】付送信)'],
+    [2, 'AIへ送る設定内容（ここを編集）'],
+    [4, '各項目の説明'],
+  ];
+  for (let col = 1; col <= 6; col++) {
+    const cell = r6.getCell(col);
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4338CA' } };
+    cell.font = { name: 'Yu Gothic UI', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.alignment = { horizontal: col === 1 ? 'center' : 'left', vertical: 'middle' };
+    cell.border = hdrBorder;
+  }
+  pHdrPairs.forEach(([col, title]) => {
+    r6.getCell(col).value = title;
+  });
+
+  // Rows 7〜14: 8段構成テーブル（画像デザイン準拠＋ターゲット層・投稿の目的を追加）
+  AI_PROMPT_PROFILE_DEFS.forEach((def, idx) => {
+    const rowNum = 7 + idx;
+    const row = ws.getRow(rowNum);
+    ws.mergeCells(`B${rowNum}:C${rowNum}`);
+    ws.mergeCells(`D${rowNum}:F${rowNum}`);
+
+    const rawVal = (theme as any)[def.key];
+    const valStr = rawVal !== undefined ? String(rawVal) : def.defaultValue;
+
+    for (let col = 1; col <= 6; col++) {
+      const cell = row.getCell(col);
+      cell.border = gridBorder;
+      cell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: col === 1 ? def.argb : 'FFFFFFFF' },
+      };
+    }
+
+    const labelCell = row.getCell(1);
+    labelCell.value = def.label;
+    labelCell.font = { name: 'Yu Gothic UI', size: 10, bold: true, color: { argb: 'FF0F172A' } };
+    labelCell.alignment = { horizontal: 'left', vertical: 'top', wrapText: true };
+
+    const valCell = row.getCell(2);
+    valCell.value = valStr;
+    valCell.font = { name: 'Yu Gothic UI', size: 10, color: { argb: 'FF0F172A' } };
+    valCell.alignment = { horizontal: 'left', vertical: 'top', wrapText: true };
+
+    const descCell = row.getCell(4);
+    descCell.value = def.description;
+    descCell.font = { name: 'Yu Gothic UI', size: 9, color: { argb: 'FF475569' } };
+    descCell.alignment = { horizontal: 'left', vertical: 'top', wrapText: true };
+
+    const lineEst = Math.max(
+      valStr.split('\n').length,
+      Math.ceil(valStr.length / 46),
+      Math.ceil(def.description.length / 44),
+      2
+    );
+    row.height = Math.min(115, Math.max(38, lineEst * 16 + 10));
+  });
+
+  ws.getRow(15).height = 10;
+
+  // Row 16: 個別テーマ・スケジュール一覧ヘッダー
+  const r16 = ws.getRow(16);
+  r16.height = 26;
+  ['No', 'AIプロンプト / 個別テーマ指示（空欄時は上の【プロンプト】を使用）', '投稿時間', '画像パス', '有効/無効', '最終生成日時'].forEach((h, i) => {
+    const c = r16.getCell(i + 1);
+    c.value = h;
+    c.font = { name: 'Yu Gothic UI', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: i === 2 ? 'FFB45309' : 'FF5B21B6' } };
+    c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    c.border = {
+      top: { style: 'medium', color: { argb: 'FF4C1D95' } },
+      left: { style: 'thin', color: { argb: 'FF475569' } },
+      bottom: { style: 'medium', color: { argb: 'FF4C1D95' } },
+      right: { style: 'thin', color: { argb: 'FF475569' } },
+    };
+  });
+
+  const prompts = theme.tweets || [];
+  const lastRow = Math.max(TEMPLATE_MAX_ROW + 10, prompts.length + 40);
+  for (let idx = 0; idx <= lastRow - 17; idx++) {
+    const rNum = 17 + idx;
+    const isEven = rNum % 2 === 0;
+    const baseBg = isEven ? 'FFF5F3FF' : 'FFFFFFFF';
+    const timeEmptyBg = isEven ? 'FFFEF9E7' : 'FFFFFDF5';
+    const p = idx < prompts.length ? prompts[idx] : null;
+    const row = ws.getRow(rNum);
+
+    const noCell = row.getCell(1);
+    noCell.value = p ? p.id || idx + 1 : null;
+    noCell.font = { name: 'Yu Gothic UI', size: 10, bold: true, color: { argb: 'FF64748B' } };
+    noCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: baseBg } };
+    noCell.alignment = { horizontal: 'center', vertical: 'middle' };
+    noCell.border = gridBorder;
+
+    const textCell = row.getCell(2);
+    textCell.value = p ? p.text || '' : null;
+    textCell.font = { name: 'Yu Gothic UI', size: 10, color: { argb: 'FF0F172A' } };
+    textCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: baseBg } };
+    textCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+    textCell.border = gridBorder;
+
+    const ptVal = p?.post_time?.trim() || '';
+    const ptCell = row.getCell(3);
+    ptCell.value = ptVal || null;
+    ptCell.font = { name: 'Yu Gothic UI', size: 10, bold: true, color: { argb: 'FF92400E' } };
+    ptCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: ptVal ? 'FFFEF3C7' : timeEmptyBg } };
+    ptCell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    ptCell.border = gridBorder;
+
+    const imgCell = row.getCell(4);
+    imgCell.value = p && p.image_path ? p.image_path : null;
+    imgCell.font = { name: 'Yu Gothic UI', size: 10, color: { argb: 'FF334155' } };
+    imgCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: baseBg } };
+    imgCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+    imgCell.border = gridBorder;
+
+    const stLabel = p ? (p.status === 'skipped' || p.status === 'failed' ? '無効' : '有効') : null;
+    const stCell = row.getCell(5);
+    stCell.value = stLabel;
+    stCell.alignment = { horizontal: 'center', vertical: 'middle' };
+    stCell.border = gridBorder;
+    if (stLabel === '無効') {
+      stCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+      stCell.font = { name: 'Yu Gothic UI', size: 10, bold: true, color: { argb: 'FFB91C1C' } };
+    } else if (stLabel) {
+      stCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
+      stCell.font = { name: 'Yu Gothic UI', size: 10, bold: true, color: { argb: 'FF15803D' } };
+    } else {
+      stCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: baseBg } };
+      stCell.font = { name: 'Yu Gothic UI', size: 10, bold: true, color: { argb: 'FF15803D' } };
+    }
+
+    const dtCell = row.getCell(6);
+    dtCell.value = p && p.posted_at ? p.posted_at : null;
+    dtCell.font = { name: 'Yu Gothic UI', size: 10, color: { argb: 'FF475569' } };
+    dtCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: baseBg } };
+    dtCell.alignment = { horizontal: 'center', vertical: 'middle' };
+    dtCell.border = gridBorder;
+
+    if (p && p.text && (p.text.includes('\n') || p.text.length > 48)) {
+      const lines = Math.max(p.text.split('\n').length, Math.floor(p.text.length / 36) + 1);
+      row.height = Math.min(140, Math.max(24, lines * 16 + 6));
+    } else {
+      row.height = 24;
+    }
+  }
+
+  ws.columns = [
+    { width: 22 },
+    { width: 52 },
+    { width: 28 },
+    { width: 28 },
+    { width: 34 },
+    { width: 24 },
+  ];
+  ws.views = [{ state: 'frozen', ySplit: 16, showGridLines: true }];
+
+  ws.addConditionalFormatting({
+    ref: 'D2',
+    rules: [
+      {
+        type: 'cellIs',
+        operator: 'equal',
+        formulae: ['"無効"'],
+        priority: 1,
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEE2E2' } },
+          font: { bold: true, color: { argb: 'FFB91C1C' } },
+        },
+      },
+      {
+        type: 'cellIs',
+        operator: 'equal',
+        formulae: ['"有効"'],
+        priority: 2,
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFDCFCE7' } },
+          font: { bold: true, color: { argb: 'FF15803D' } },
+        },
+      },
+    ],
+  });
+
+  ws.addConditionalFormatting({
+    ref: `E17:E${lastRow}`,
+    rules: [
+      {
+        type: 'cellIs',
+        operator: 'equal',
+        formulae: ['"有効"'],
+        priority: 1,
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFDCFCE7' } },
+          font: { bold: true, color: { argb: 'FF15803D' } },
+        },
+      },
+      {
+        type: 'cellIs',
+        operator: 'equal',
+        formulae: ['"無効"'],
+        priority: 2,
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEE2E2' } },
+          font: { bold: true, color: { argb: 'FFB91C1C' } },
+        },
+      },
+      {
+        type: 'expression',
+        formulae: ['AND(ISBLANK(E17),MOD(ROW(),2)=0)'],
+        priority: 3,
+        style: { fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFF5F3FF' } } },
+      },
+      {
+        type: 'expression',
+        formulae: ['AND(ISBLANK(E17),MOD(ROW(),2)=1)'],
+        priority: 4,
+        style: { fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFFFFFF' } } },
+      },
+    ],
+  });
+
+  ws.addConditionalFormatting({
+    ref: `C17:C${lastRow}`,
+    rules: [
+      {
+        type: 'expression',
+        formulae: ['LEN(TRIM(C17))>0'],
+        priority: 1,
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEF3C7' } },
+          font: { bold: true, color: { argb: 'FF92400E' } },
+        },
+      },
+      {
+        type: 'expression',
+        formulae: ['AND(LEN(TRIM(C17))=0,MOD(ROW(),2)=0)'],
+        priority: 2,
+        style: { fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFEF9E7' } } },
+      },
+      {
+        type: 'expression',
+        formulae: ['AND(LEN(TRIM(C17))=0,MOD(ROW(),2)=1)'],
+        priority: 3,
+        style: { fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFFFDF5' } } },
+      },
+    ],
+  });
+}
+
+/**
  * 2. テーマ別シートを色付き＆削除耐性（200行書式＋条件付き書式）で書き込み
  */
 function populateThemeWorksheet(ws: ExcelJS.Worksheet, theme: ThemeSheet) {
+  if (theme.isAiPost) {
+    populateAiWorksheet(ws, theme);
+    return;
+  }
   const borderThinSlate: Partial<ExcelJS.Border> = { style: 'thin', color: { argb: 'FFCBD5E1' } };
   const gridBorder: Partial<ExcelJS.Borders> = {
     top: borderThinSlate,
@@ -684,6 +1199,10 @@ export async function parseExcelFile(file: File): Promise<ParsedExcelResult> {
           if (aoa.length === 0) continue;
 
           const row0 = (aoa[0] || []).map((v) => String(v || '').trim());
+          const row2 = (aoa[2] || []).map((v) => String(v || '').trim());
+          const sNameLow = sName.trim().toLowerCase();
+          const isAiPost =
+            Boolean(row2[0]?.includes('AIエンジン')) || sNameLow.startsWith('aiポスト') || sNameLow === 'ai';
           const hasThemeBanner = row0[0]?.includes('実行時間') && (row0[1]?.includes('曜日') || row0[2]?.includes('間隔'));
 
           let activeTimeRange = legacySettings
@@ -695,29 +1214,94 @@ export async function parseExcelFile(file: File): Promise<ParsedExcelResult> {
             : '120~360分';
           let tweetOrderMode = legacySettings?.tweetOrderMode ?? 1;
           let isActive = true;
-          let memo = DEFAULT_THEME_MEMO;
+          let memo = isAiPost ? DEFAULT_AI_MEMO : DEFAULT_THEME_MEMO;
+          let aiEngine = 'duckai';
+          let aiModel = '';
+          let aiFallback = '';
+          let aiWindowLink: '1' | '0' = '1';
+          let aiApiOrUrl = '';
 
           if (hasThemeBanner && aoa.length > 1) {
             const row1 = aoa[1] || [];
             if (String(row1[0] || '').trim()) activeTimeRange = String(row1[0]).trim();
             if (String(row1[1] || '').trim()) weekdays = String(row1[1]).trim();
             if (String(row1[2] || '').trim()) intervalRange = String(row1[2]).trim();
-            const rawMode = String(row1[3] || '').trim();
-            if (rawMode) {
-              tweetOrderMode = rawMode.startsWith('0') || (rawMode.includes('上') && !rawMode.includes('ランダム')) ? 0 : 1;
+            if (isAiPost || String(row0[3] || '').includes('有効')) {
+              const rawActive = String(row1[3] || '').trim();
+              if (rawActive) {
+                isActive = !['無効', '停止', 'OFF', 'off', '0', 'false'].includes(rawActive);
+              }
+              if (String(row1[4] || '').trim()) memo = String(row1[4]).trim();
+            } else {
+              const rawMode = String(row1[3] || '').trim();
+              if (rawMode) {
+                tweetOrderMode = rawMode.startsWith('0') || (rawMode.includes('上') && !rawMode.includes('ランダム')) ? 0 : 1;
+              }
+              const rawActive = String(row1[4] || '').trim();
+              if (rawActive) {
+                isActive = !['無効', '停止', 'OFF', 'off', '0', 'false'].includes(rawActive);
+              }
+              if (String(row1[5] || '').trim()) memo = String(row1[5]).trim();
             }
-            const rawActive = String(row1[4] || '').trim();
-            if (rawActive) {
-              isActive = !['無効', '停止', 'OFF', 'off', '0', 'false'].includes(rawActive);
-            }
-            if (String(row1[5] || '').trim()) memo = String(row1[5]).trim();
           }
 
-          // 投稿テーブルのヘッダー行を特定
-          let headerRowIdx = hasThemeBanner ? 3 : 0;
-          for (let r = hasThemeBanner ? 2 : 0; r < Math.min(aoa.length, 15); r++) {
+          let aiPersona: string = AI_PROMPT_PROFILE_DEFS[0].defaultValue;
+          let aiTargetAudience: string = AI_PROMPT_PROFILE_DEFS[1].defaultValue;
+          let aiPostGoal: string = AI_PROMPT_PROFILE_DEFS[2].defaultValue;
+          let aiToneRules: string = AI_PROMPT_PROFILE_DEFS[3].defaultValue;
+          let aiMainPrompt: string = AI_PROMPT_PROFILE_DEFS[4].defaultValue;
+          let aiExamples: string = AI_PROMPT_PROFILE_DEFS[5].defaultValue;
+          let aiNgRules: string = AI_PROMPT_PROFILE_DEFS[6].defaultValue;
+          let aiOutputRules: string = AI_PROMPT_PROFILE_DEFS[7].defaultValue;
+
+          if (isAiPost && row2[0]?.includes('AIエンジン') && aoa.length > 3) {
+            const row3 = aoa[3] || [];
+            const rawEng = String(row3[0] || '').trim().toLowerCase();
+            if (rawEng) {
+              aiEngine = rawEng;
+            }
+            aiModel = String(row3[1] || '').trim();
+            aiFallback = String(row3[2] || '').trim();
+            const rawWin = String(row3[3] || '1').trim().toLowerCase();
+            aiWindowLink = ['0', 'off', 'false', '無効', 'no'].includes(rawWin) ? '0' : '1';
+            aiApiOrUrl = String(row3[4] || '').trim();
+
+            for (let r = 5; r < Math.min(aoa.length, 22); r++) {
+              const rowArr = aoa[r] || [];
+              const lbl = String(rowArr[0] || '').trim();
+              const val = String(rowArr[1] ?? '');
+              if (lbl === 'キャラ設定') aiPersona = val;
+              else if (lbl === 'ターゲット層') aiTargetAudience = val;
+              else if (lbl === '投稿の目的') aiPostGoal = val;
+              else if (lbl === '口調・文体ルール') aiToneRules = val;
+              else if (lbl === 'プロンプト') aiMainPrompt = val;
+              else if (lbl === 'お手本サンプル') aiExamples = val;
+              else if (lbl === 'NGルール') aiNgRules = val;
+              else if (lbl === '出力ルール') aiOutputRules = val;
+            }
+          }
+
+          // 投稿テーブルのヘッダー行を特定（列Aの項目名「プロンプト」と誤認しないよう列B以降を判定）
+          let headerRowIdx = isAiPost ? 15 : hasThemeBanner ? 3 : 0;
+          for (let r = isAiPost ? 5 : hasThemeBanner ? 2 : 0; r < Math.min(aoa.length, 25); r++) {
             const rowVals = (aoa[r] || []).map((v) => String(v || '').trim().toLowerCase());
-            if (rowVals.some((v) => ['ツイート文章', 'ポスト文章', '本文', 'text'].includes(v))) {
+            const colsToCheck = rowVals.length > 1 ? rowVals.slice(1) : rowVals;
+            if (
+              colsToCheck.some(
+                (v) =>
+                  [
+                    'ツイート文章',
+                    'ポスト文章',
+                    '本文',
+                    'text',
+                    'aiプロンプト / テーマ指示文',
+                    'aiプロンプト / 個別テーマ指示(空欄時は上の【プロンプト】を使用)',
+                    'aiプロンプト / 個別テーマ指示（空欄時は上の【プロンプト】を使用）',
+                    'aiプロンプト',
+                    'プロンプト',
+                  ].includes(v) || v.startsWith('aiプロンプト')
+              )
+            ) {
               headerRowIdx = r;
               break;
             }
@@ -725,13 +1309,25 @@ export async function parseExcelFile(file: File): Promise<ParsedExcelResult> {
 
           const headers = (aoa[headerRowIdx] || []).map((v) => String(v || '').trim().toLowerCase());
           let noCol = headers.findIndex((h) => ['no', 'no.', 'id', '番号'].includes(h));
-          let textCol = headers.findIndex((h) =>
-            ['ツイート文章', 'ポスト文章', 'ツイート本文', '本文', 'text'].includes(h)
+          let textCol = headers.findIndex(
+            (h) =>
+              [
+                'ツイート文章',
+                'ポスト文章',
+                'ツイート本文',
+                '本文',
+                'text',
+                'aiプロンプト / テーマ指示文',
+                'aiプロンプト / 個別テーマ指示(空欄時は上の【プロンプト】を使用)',
+                'aiプロンプト / 個別テーマ指示（空欄時は上の【プロンプト】を使用）',
+                'aiプロンプト',
+                'プロンプト',
+              ].includes(h) || h.startsWith('aiプロンプト')
           );
           const ptCol = headers.findIndex((h) => ['投稿時間', '投稿時間帯', '時間指定', 'post_time', 'time'].includes(h));
           let imgCol = headers.findIndex((h) => ['画像パス', '画像', '画像フォルダ', 'image_path', 'image'].includes(h));
-          let statusCol = headers.findIndex((h) => ['ステータス', 'status'].includes(h));
-          let dateCol = headers.findIndex((h) => ['投稿日時', 'posted_at'].includes(h));
+          let statusCol = headers.findIndex((h) => ['ステータス', 'status', '有効/無効'].includes(h));
+          let dateCol = headers.findIndex((h) => ['投稿日時', 'posted_at', '最終生成日時'].includes(h));
 
           if (textCol < 0) textCol = 1;
           if (noCol < 0) noCol = 0;
@@ -749,9 +1345,15 @@ export async function parseExcelFile(file: File): Promise<ParsedExcelResult> {
 
             const rawStatus = String(row[statusCol] ?? '').trim().toLowerCase();
             let status: TweetItem['status'] = 'pending';
-            if (['posted', '投稿済', '投稿済み', '完了'].includes(rawStatus)) status = 'posted';
-            else if (['failed', '失敗', 'エラー'].includes(rawStatus)) status = 'failed';
-            else if (['skipped', 'スキップ'].includes(rawStatus)) status = 'skipped';
+            if (isAiPost) {
+              status = ['無効', '停止', 'off', 'false', '0', 'disabled', 'skipped', 'スキップ'].includes(rawStatus)
+                ? 'skipped'
+                : 'pending';
+            } else {
+              if (['posted', '投稿済', '投稿済み', '完了'].includes(rawStatus)) status = 'posted';
+              else if (['failed', '失敗', 'エラー'].includes(rawStatus)) status = 'failed';
+              else if (['skipped', 'スキップ'].includes(rawStatus)) status = 'skipped';
+            }
 
             parsedTweets.push({
               id: Number(row[noCol]) || parsedTweets.length + 1,
@@ -773,6 +1375,24 @@ export async function parseExcelFile(file: File): Promise<ParsedExcelResult> {
             isActive,
             memo,
             tweets: parsedTweets,
+            ...(isAiPost
+              ? {
+                  isAiPost: true,
+                  aiEngine,
+                  aiModel,
+                  aiFallback,
+                  aiWindowLink,
+                  aiApiOrUrl,
+                  aiPersona,
+                  aiTargetAudience,
+                  aiPostGoal,
+                  aiToneRules,
+                  aiMainPrompt,
+                  aiExamples,
+                  aiNgRules,
+                  aiOutputRules,
+                }
+              : {}),
           });
         }
 

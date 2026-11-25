@@ -2,6 +2,7 @@ import JSZip from 'jszip';
 import { AccountConfig, BotOperationSettings, DmTargetItem } from '../types';
 import { accountMultiTabToBinary, accountsInfoToExcelBinary } from './excelHelper';
 import autoTweetPlaywrightRaw from '../../auto_tweet_playwright.py?raw';
+import aiPostEngineRaw from '../../ai_post_engine.py?raw';
 import updatePs1Raw from '../../update.ps1?raw';
 import updateThemesExcelRaw from '../../update_themes_excel.py?raw';
 import xBotGuiPyRaw from '../../x_bot_gui.py?raw';
@@ -31,6 +32,7 @@ export async function generatePythonProjectZip(
 
   // 1. 実行・GUI・Excel更新本体（Python）
   zip.file('auto_tweet_playwright.py', autoTweetPlaywrightRaw);
+  zip.file('ai_post_engine.py', aiPostEngineRaw);
   zip.file('x_bot_gui.py', xBotGuiPyRaw);
   zip.file('update_themes_excel.py', updateThemesExcelRaw);
   zip.file('requirements.txt', BROWSER_REQUIREMENTS);
