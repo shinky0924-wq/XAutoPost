@@ -52,7 +52,14 @@ AI_PROMPT_PROFILE_DEFS = [
         "label": "キャラ設定",
         "color": "EDE9FE",
         "default": "あなたはX(Twitter)で役立つ発信をする親しみやすく魅力的なユーザーです。",
-        "desc": "年齢層・立場・発信ジャンル・運用目的など、アカウントの人物像を設定します（空欄で省略可）",
+        "desc": "年齢層・立場・発信ジャンル・役割など、発信者の人物像を設定します（空欄で省略可）",
+    },
+    {
+        "key": "ai_usp",
+        "label": "自店の強み・アピールポイント（USP）",
+        "color": "CCFBF1",
+        "default": "",
+        "desc": "他店・他アカウントにはない強み、実績、こだわり、選ばれる理由を記述します（例: 当日予約OK／歴15年／初心者特化・空欄で省略可）",
     },
     {
         "key": "ai_target_audience",
@@ -62,18 +69,11 @@ AI_PROMPT_PROFILE_DEFS = [
         "desc": "「誰に届けるか」の指定です。発信側の「キャラ設定」とは別に、読者の属性・悩み・興味関心をAIに伝えます（空欄で省略可）",
     },
     {
-        "key": "ai_post_goal",
-        "label": "投稿の目的",
-        "color": "ECFCCB",
-        "default": "読者の共感や「なるほど」を引き出し、いいね・保存・プロフィール閲覧やリプライにつなげること。",
-        "desc": "プロフィール画面への誘導、リンクのクリック、リプライの獲得など、読者に最終的にどう行動してほしいかの着地点です（空欄で省略可）",
-    },
-    {
-        "key": "ai_tone_rules",
-        "label": "口調・文体ルール",
-        "color": "FEF3C7",
-        "default": "一人称は使わず自然なです・ます調で、親しみやすく柔らかい文体にしてください。絵文字は文末に0〜1個まで、感嘆符（！）の連続は控えてください。",
-        "desc": "一人称・敬語/タメ口・絵文字や記号の癖など、文章のトーンと口調を指定します（空欄で省略可）",
+        "key": "ai_post_theme",
+        "label": "投稿テーマ（切り口）",
+        "color": "E0E7FF",
+        "default": "",
+        "desc": "投稿全体の軸や切り口を指定します（例: お悩み解決／よくある失敗と対策／豆知識／サービス活用法・空欄で省略可）",
     },
     {
         "key": "ai_main_prompt",
@@ -83,11 +83,25 @@ AI_PROMPT_PROFILE_DEFS = [
         "desc": "内容の作り方・文字数目安など具体的な作成指示を記述してください（改行を保持したままAIへ送信されます）",
     },
     {
+        "key": "ai_post_goal",
+        "label": "具体的なCTA（行動喚起）",
+        "color": "ECFCCB",
+        "default": "読者の共感や納得を引き出し、いいね・保存・プロフィール閲覧・固定ポストの確認やリプライなど次の行動へ自然につなげること。",
+        "desc": "投稿を読んだ後に読者に取ってほしい具体的な行動を指定します（例: プロフリンクから予約／保存して見返す／リプで感想を送る 等・空欄で省略可）",
+    },
+    {
+        "key": "ai_tone_rules",
+        "label": "口調・文体ルール",
+        "color": "FEF3C7",
+        "default": "一人称は使わず自然なです・ます調で、親しみやすく柔らかい文体にしてください。絵文字は文末に0〜1個まで、感嘆符（！）の連続は控えてください。",
+        "desc": "一人称・敬語/タメ口・絵文字や記号の癖など、文章のトーンと口調を指定します（空欄で省略可）",
+    },
+    {
         "key": "ai_examples",
         "label": "お手本サンプル",
         "color": "FCE7F3",
         "default": "例1: 朝のたった5分で今日やることを3つだけ書き出すようにしたら、1日の焦りが驚くほど減りました。全部完璧にやろうとしない方が案外うまくいきますよね✨\n例2: 「あとでやろう」はだいたい忘れるので、2分で終わることはその場で片付けるようにしています。小さなストレスが溜まらなくておすすめです。",
-        "desc": "このアカウントらしい理想の投稿例を2〜3個記述してください。AIがトーンと距離感の参考にします（空欄で省略可）",
+        "desc": "このアカウントらしい理想の投稿例を2〜3個記述してください。AIが口調・構成・距離感の参考にします（空欄で省略可）",
     },
     {
         "key": "ai_ng_rules",
@@ -101,7 +115,7 @@ AI_PROMPT_PROFILE_DEFS = [
         "label": "出力ルール",
         "color": "ECFDF5",
         "default": "※出力は投稿するメッセージ本文のみ（140文字以内）で返してください。挨拶や前置き（例：「了解しました」「投稿案:」）や引用符などの余計な注釈は一切含めないでください。",
-        "desc": "本文のみ出力・前置きや「」禁止・文字数上限などの最終整形ルールです（空欄で省略可）",
+        "desc": "本文のみ出力・前置きや「」禁止・文字数上限などの最終整形ルールです（最後に配置することでAIの遵守率を高めます・空欄で省略可）",
     },
 ]
 
@@ -187,7 +201,7 @@ def _is_theme_settings_row(ws) -> bool:
 
 
 def _find_tweet_header_row(ws) -> int | None:
-    max_scan = min(25, max(ws.max_row, 1))
+    max_scan = min(28, max(ws.max_row, 1))
     header_names = (
         "ツイート文章",
         "ポスト文章",
@@ -263,14 +277,20 @@ def _read_ai_sheet_data(ws, fallback_settings: dict | None = None) -> tuple[dict
             settings["ai_window_link"] = "1"
         settings["ai_api_or_url"] = str(ws.cell(4, 5).value or "").strip()
 
-    label_to_key = {d["label"]: d["key"] for d in AI_PROMPT_PROFILE_DEFS}
-    for r in range(6, min(ws.max_row, 22) + 1):
+    label_to_key = {_norm(d["label"]): d["key"] for d in AI_PROMPT_PROFILE_DEFS}
+    label_to_key.update({
+        "投稿の目的": "ai_post_goal",
+        "具体的なCTA": "ai_post_goal",
+        "自店の強み・アピールポイント": "ai_usp",
+        "投稿テーマ": "ai_post_theme",
+    })
+    for r in range(6, min(ws.max_row, 25) + 1):
         lbl = _norm(ws.cell(r, 1).value)
         if lbl in label_to_key:
             val = ws.cell(r, 2).value
             settings[label_to_key[lbl]] = "" if val is None else str(val)
 
-    header_row = _find_tweet_header_row(ws) or 16
+    header_row = _find_tweet_header_row(ws) or 18
     prompts: list[dict] = []
     for r in range(header_row + 1, ws.max_row + 1):
         txt = str(ws.cell(r, 2).value or "").strip()
@@ -837,7 +857,7 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
     ws.cell(6, 4, "各項目の説明")
     ws.row_dimensions[6].height = 24
 
-    # Rows 7〜14: 8段構成テーブル
+    # Rows 7〜16: 10段構成テーブル（AIが認識しやすい順番）
     fill_white = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
     font_label_dark = Font(name="Yu Gothic UI", size=10, bold=True, color="0F172A")
     font_desc_gray = Font(name="Yu Gothic UI", size=9, bold=False, color="475569")
@@ -872,10 +892,10 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         )
         ws.row_dimensions[pr].height = min(115, max(38, est_lines * 16 + 10))
 
-    # Row 15: スペーサー
-    ws.row_dimensions[15].height = 10
+    # Row 17: スペーサー
+    ws.row_dimensions[17].height = 10
 
-    # Row 16: 個別テーマ・スケジュール一覧ヘッダー
+    # Row 18: 個別テーマ・スケジュール一覧ヘッダー
     hdr_border_tbl = Border(
         left=Side(border_style="thin", color="475569"),
         right=Side(border_style="thin", color="475569"),
@@ -883,17 +903,17 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         bottom=border_med_purple,
     )
     for c_idx, h_text in enumerate(AI_PROMPT_HEADERS, 1):
-        cell = ws.cell(16, c_idx, h_text)
+        cell = ws.cell(18, c_idx, h_text)
         cell.font = font_hdr_sm
         cell.fill = fill_time_hdr if c_idx == 3 else fill_table_hdr
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = hdr_border_tbl
-    ws.row_dimensions[16].height = 26
+    ws.row_dimensions[18].height = 26
 
-    # Row 17〜210: プロンプト行＆事前書式
+    # Row 19〜210: プロンプト行＆事前書式
     total_rows = max(TEMPLATE_MAX_ROW + 10, len(prompts) + 40)
-    for idx in range(total_rows - 16):
-        r = 17 + idx
+    for idx in range(total_rows - 18):
+        r = 19 + idx
         is_even = (r % 2 == 0)
         base_fill = fill_row_even if is_even else fill_row_odd
         time_empty_fill = fill_time_empty_even if is_even else fill_time_empty_odd

@@ -48,12 +48,14 @@ export interface ThemeSheet {
   aiFallback?: string; // 空欄=自動切替 / off=切替なし / カンマ区切り複数可
   aiWindowLink?: '1' | '0'; // 1=ON / 0=OFF
   aiApiOrUrl?: string; // APIキー / 接続URL (カンマ区切り複数可)
-  // AIプロンプト構成項目（AIへは【項目名】付き・読みやすい順番で送信）
+  // AIプロンプト構成項目（AIへは【項目名】付き・AIが認識しやすい順番で送信）
   aiPersona?: string;
+  aiUsp?: string;
   aiTargetAudience?: string;
-  aiPostGoal?: string;
-  aiToneRules?: string;
+  aiPostTheme?: string;
   aiMainPrompt?: string;
+  aiPostGoal?: string; // 具体的なCTA（行動喚起）
+  aiToneRules?: string;
   aiExamples?: string;
   aiNgRules?: string;
   aiOutputRules?: string;

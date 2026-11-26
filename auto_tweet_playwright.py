@@ -814,22 +814,28 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
 
         ai_lbl_map = {
             "キャラ設定": "ai_persona",
+            "自店の強み・アピールポイント(USP)": "ai_usp",
+            "自店の強み・アピールポイント": "ai_usp",
             "ターゲット層": "ai_target_audience",
+            "投稿テーマ(切り口)": "ai_post_theme",
+            "投稿テーマ": "ai_post_theme",
+            "プロンプト": "ai_main_prompt",
+            "具体的なCTA(行動喚起)": "ai_post_goal",
+            "具体的なCTA": "ai_post_goal",
             "投稿の目的": "ai_post_goal",
             "口調・文体ルール": "ai_tone_rules",
-            "プロンプト": "ai_main_prompt",
             "お手本サンプル": "ai_examples",
             "NGルール": "ai_ng_rules",
             "出力ルール": "ai_output_rules",
         }
-        for pr in range(6, min(ws.max_row, 22) + 1):
+        for pr in range(6, min(ws.max_row, 25) + 1):
             p_lbl = normalize_text(ws.cell(pr, 1).value)
             if p_lbl in ai_lbl_map:
                 settings[ai_lbl_map[p_lbl]] = str(ws.cell(pr, 2).value or "").strip()
 
     header_row = None
     scan_start = (5 if is_ai else 3) if has_theme_banner else 1
-    scan_end = min(25, max(ws.max_row, 18))
+    scan_end = min(28, max(ws.max_row, 20))
     header_keywords = (
         "ツイート文章",
         "ポスト文章",
@@ -852,7 +858,7 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
             break
 
     if header_row is None:
-        header_row = (16 if is_ai else 4) if has_theme_banner else 1
+        header_row = (18 if is_ai else 4) if has_theme_banner else 1
 
     text_col = 2
     post_time_col = 3 if (has_theme_banner or is_ai) else None

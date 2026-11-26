@@ -386,8 +386,9 @@ def build_tweet_generation_prompts(
     memo: str = "",
 ) -> tuple[str, str]:
     """
-    固定プロンプトをシステムプロンプトとし、AIが読みやすい順番で
-    【キャラ設定】→【ターゲット層】→【投稿の目的】→【口調・文体ルール】→【プロンプト】→【お手本サンプル】→【NGルール】→【出力ルール】
+    固定プロンプトをシステムプロンプトとし、AIが認識しやすい順番で
+    【キャラ設定】→【自店の強み・アピールポイント（USP）】→【ターゲット層】→【投稿テーマ（切り口）】→
+    【プロンプト】→【具体的なCTA（行動喚起）】→【口調・文体ルール】→【お手本サンプル】→【NGルール】→【出力ルール】
     を組み立てて返す。不要な自動付加文（日時・アカウント名・直近履歴等）は含めない。
     """
     st = ai_settings or {}
@@ -401,10 +402,12 @@ def build_tweet_generation_prompts(
 
     ordered_fields = [
         ("キャラ設定", str(st.get("ai_persona") or "").strip()),
+        ("自店の強み・アピールポイント（USP）", str(st.get("ai_usp") or "").strip()),
         ("ターゲット層", str(st.get("ai_target_audience") or "").strip()),
-        ("投稿の目的", str(st.get("ai_post_goal") or "").strip()),
-        ("口調・文体ルール", str(st.get("ai_tone_rules") or "").strip()),
+        ("投稿テーマ（切り口）", str(st.get("ai_post_theme") or "").strip()),
         ("プロンプト", combined_prompt),
+        ("具体的なCTA（行動喚起）", str(st.get("ai_post_goal") or "").strip()),
+        ("口調・文体ルール", str(st.get("ai_tone_rules") or "").strip()),
         ("お手本サンプル", str(st.get("ai_examples") or "").strip()),
         ("NGルール", str(st.get("ai_ng_rules") or "").strip()),
         ("出力ルール", str(st.get("ai_output_rules") or "").strip()),

@@ -18,26 +18,36 @@ const DM_TARGETS_STORAGE_KEY = 'x_auto_tweet_dmtargets_v1';
 const AI_SHEET_MIGRATION_KEY = 'x_auto_tweet_ai_sheet_seeded_v1';
 
 function backfillAiPromptFields(list: AccountConfig[]): AccountConfig[] {
+  const defMap = Object.fromEntries(AI_PROMPT_PROFILE_DEFS.map((d) => [d.key, d.defaultValue]));
   return list.map((acc) => {
     if (!acc.themes || acc.themes.length === 0) return acc;
     let changed = false;
     const nextThemes = acc.themes.map((th) => {
       if (!th.isAiPost && !th.name.toLowerCase().startsWith('aiポスト')) return th;
-      if (th.aiPersona !== undefined && th.aiTargetAudience !== undefined && th.aiPostGoal !== undefined) {
+      if (
+        th.aiPersona !== undefined &&
+        th.aiUsp !== undefined &&
+        th.aiTargetAudience !== undefined &&
+        th.aiPostTheme !== undefined &&
+        th.aiMainPrompt !== undefined &&
+        th.aiPostGoal !== undefined
+      ) {
         return th;
       }
       changed = true;
       return {
         ...th,
         isAiPost: true,
-        aiPersona: th.aiPersona ?? AI_PROMPT_PROFILE_DEFS[0].defaultValue,
-        aiTargetAudience: th.aiTargetAudience ?? AI_PROMPT_PROFILE_DEFS[1].defaultValue,
-        aiPostGoal: th.aiPostGoal ?? AI_PROMPT_PROFILE_DEFS[2].defaultValue,
-        aiToneRules: th.aiToneRules ?? AI_PROMPT_PROFILE_DEFS[3].defaultValue,
-        aiMainPrompt: th.aiMainPrompt ?? AI_PROMPT_PROFILE_DEFS[4].defaultValue,
-        aiExamples: th.aiExamples ?? AI_PROMPT_PROFILE_DEFS[5].defaultValue,
-        aiNgRules: th.aiNgRules ?? AI_PROMPT_PROFILE_DEFS[6].defaultValue,
-        aiOutputRules: th.aiOutputRules ?? AI_PROMPT_PROFILE_DEFS[7].defaultValue,
+        aiPersona: th.aiPersona ?? defMap.aiPersona,
+        aiUsp: th.aiUsp ?? defMap.aiUsp,
+        aiTargetAudience: th.aiTargetAudience ?? defMap.aiTargetAudience,
+        aiPostTheme: th.aiPostTheme ?? defMap.aiPostTheme,
+        aiMainPrompt: th.aiMainPrompt ?? defMap.aiMainPrompt,
+        aiPostGoal: th.aiPostGoal ?? defMap.aiPostGoal,
+        aiToneRules: th.aiToneRules ?? defMap.aiToneRules,
+        aiExamples: th.aiExamples ?? defMap.aiExamples,
+        aiNgRules: th.aiNgRules ?? defMap.aiNgRules,
+        aiOutputRules: th.aiOutputRules ?? defMap.aiOutputRules,
       };
     });
     return changed ? { ...acc, themes: nextThemes } : acc;

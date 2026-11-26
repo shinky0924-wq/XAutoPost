@@ -19,7 +19,15 @@ export const AI_PROMPT_PROFILE_DEFS = [
     bgHex: '#EDE9FE',
     argb: 'FFEDE9FE',
     defaultValue: 'あなたはX(Twitter)で役立つ発信をする親しみやすく魅力的なユーザーです。',
-    description: '年齢層・立場・発信ジャンル・運用目的など、アカウントの人物像を設定します（空欄で省略可）',
+    description: '年齢層・立場・発信ジャンル・役割など、発信者の人物像を設定します（空欄で省略可）',
+  },
+  {
+    key: 'aiUsp',
+    label: '自店の強み・アピールポイント（USP）',
+    bgHex: '#CCFBF1',
+    argb: 'FFCCFBF1',
+    defaultValue: '',
+    description: '他店・他アカウントにはない強み、実績、こだわり、選ばれる理由を記述します（例: 当日予約OK／歴15年／初心者特化・空欄で省略可）',
   },
   {
     key: 'aiTargetAudience',
@@ -30,20 +38,12 @@ export const AI_PROMPT_PROFILE_DEFS = [
     description: '「誰に届けるか」の指定です。発信側の「キャラ設定」とは別に、読者の属性・悩み・興味関心をAIに伝えます（空欄で省略可）',
   },
   {
-    key: 'aiPostGoal',
-    label: '投稿の目的',
-    bgHex: '#ECFCCB',
-    argb: 'FFECFCCB',
-    defaultValue: '読者の共感や「なるほど」を引き出し、いいね・保存・プロフィール閲覧やリプライにつなげること。',
-    description: 'プロフィール画面への誘導、リンクのクリック、リプライの獲得など、読者に最終的にどう行動してほしいかの着地点です（空欄で省略可）',
-  },
-  {
-    key: 'aiToneRules',
-    label: '口調・文体ルール',
-    bgHex: '#FEF3C7',
-    argb: 'FFFEF3C7',
-    defaultValue: '一人称は使わず自然なです・ます調で、親しみやすく柔らかい文体にしてください。絵文字は文末に0〜1個まで、感嘆符（！）の連続は控えてください。',
-    description: '一人称・敬語/タメ口・絵文字や記号の癖など、文章のトーンと口調を指定します（空欄で省略可）',
+    key: 'aiPostTheme',
+    label: '投稿テーマ（切り口）',
+    bgHex: '#E0E7FF',
+    argb: 'FFE0E7FF',
+    defaultValue: '',
+    description: '投稿全体の軸や切り口を指定します（例: お悩み解決／よくある失敗と対策／豆知識／サービス活用法・空欄で省略可）',
   },
   {
     key: 'aiMainPrompt',
@@ -54,13 +54,29 @@ export const AI_PROMPT_PROFILE_DEFS = [
     description: '内容の作り方・文字数目安など具体的な作成指示を記述してください（改行を保持したままAIへ送信されます）',
   },
   {
+    key: 'aiPostGoal',
+    label: '具体的なCTA（行動喚起）',
+    bgHex: '#ECFCCB',
+    argb: 'FFECFCCB',
+    defaultValue: '読者の共感や納得を引き出し、いいね・保存・プロフィール閲覧・固定ポストの確認やリプライなど次の行動へ自然につなげること。',
+    description: '投稿を読んだ後に読者に取ってほしい具体的な行動を指定します（例: プロフリンクから予約／保存して見返す／リプで感想を送る 等・空欄で省略可）',
+  },
+  {
+    key: 'aiToneRules',
+    label: '口調・文体ルール',
+    bgHex: '#FEF3C7',
+    argb: 'FFFEF3C7',
+    defaultValue: '一人称は使わず自然なです・ます調で、親しみやすく柔らかい文体にしてください。絵文字は文末に0〜1個まで、感嘆符（！）の連続は控えてください。',
+    description: '一人称・敬語/タメ口・絵文字や記号の癖など、文章のトーンと口調を指定します（空欄で省略可）',
+  },
+  {
     key: 'aiExamples',
     label: 'お手本サンプル',
     bgHex: '#FCE7F3',
     argb: 'FFFCE7F3',
     defaultValue:
       '例1: 朝のたった5分で今日やることを3つだけ書き出すようにしたら、1日の焦りが驚くほど減りました。全部完璧にやろうとしない方が案外うまくいきますよね✨\n例2: 「あとでやろう」はだいたい忘れるので、2分で終わることはその場で片付けるようにしています。小さなストレスが溜まらなくておすすめです。',
-    description: 'このアカウントらしい理想の投稿例を2〜3個記述してください。AIがトーンと距離感の参考にします（空欄で省略可）',
+    description: 'このアカウントらしい理想の投稿例を2〜3個記述してください。AIが口調・構成・距離感の参考にします（空欄で省略可）',
   },
   {
     key: 'aiNgRules',
@@ -76,7 +92,7 @@ export const AI_PROMPT_PROFILE_DEFS = [
     bgHex: '#ECFDF5',
     argb: 'FFECFDF5',
     defaultValue: '※出力は投稿するメッセージ本文のみ（140文字以内）で返してください。挨拶や前置き（例：「了解しました」「投稿案:」）や引用符などの余計な注釈は一切含めないでください。',
-    description: '本文のみ出力・前置きや「」禁止・文字数上限などの最終整形ルールです（空欄で省略可）',
+    description: '本文のみ出力・前置きや「」禁止・文字数上限などの最終整形ルールです（最後に配置することでAIの遵守率を高めます・空欄で省略可）',
   },
 ] as const;
 
@@ -114,13 +130,15 @@ export function createDefaultAiTheme(accountName = ''): ThemeSheet {
     aiWindowLink: '1',
     aiApiOrUrl: '',
     aiPersona: AI_PROMPT_PROFILE_DEFS[0].defaultValue,
-    aiTargetAudience: AI_PROMPT_PROFILE_DEFS[1].defaultValue,
-    aiPostGoal: AI_PROMPT_PROFILE_DEFS[2].defaultValue,
-    aiToneRules: AI_PROMPT_PROFILE_DEFS[3].defaultValue,
+    aiUsp: AI_PROMPT_PROFILE_DEFS[1].defaultValue,
+    aiTargetAudience: AI_PROMPT_PROFILE_DEFS[2].defaultValue,
+    aiPostTheme: AI_PROMPT_PROFILE_DEFS[3].defaultValue,
     aiMainPrompt: AI_PROMPT_PROFILE_DEFS[4].defaultValue,
-    aiExamples: AI_PROMPT_PROFILE_DEFS[5].defaultValue,
-    aiNgRules: AI_PROMPT_PROFILE_DEFS[6].defaultValue,
-    aiOutputRules: AI_PROMPT_PROFILE_DEFS[7].defaultValue,
+    aiPostGoal: AI_PROMPT_PROFILE_DEFS[5].defaultValue,
+    aiToneRules: AI_PROMPT_PROFILE_DEFS[6].defaultValue,
+    aiExamples: AI_PROMPT_PROFILE_DEFS[7].defaultValue,
+    aiNgRules: AI_PROMPT_PROFILE_DEFS[8].defaultValue,
+    aiOutputRules: AI_PROMPT_PROFILE_DEFS[9].defaultValue,
     tweets: [
       {
         id: 1,
@@ -437,7 +455,7 @@ function populateAiWorksheet(ws: ExcelJS.Worksheet, theme: ThemeSheet) {
     r6.getCell(col).value = title;
   });
 
-  // Rows 7〜14: 8段構成テーブル（画像デザイン準拠＋ターゲット層・投稿の目的を追加）
+  // Rows 7〜16: 10段構成テーブル（AIが認識しやすい順番で配列）
   AI_PROMPT_PROFILE_DEFS.forEach((def, idx) => {
     const rowNum = 7 + idx;
     const row = ws.getRow(rowNum);
@@ -481,13 +499,13 @@ function populateAiWorksheet(ws: ExcelJS.Worksheet, theme: ThemeSheet) {
     row.height = Math.min(115, Math.max(38, lineEst * 16 + 10));
   });
 
-  ws.getRow(15).height = 10;
+  ws.getRow(17).height = 10;
 
-  // Row 16: 個別テーマ・スケジュール一覧ヘッダー
-  const r16 = ws.getRow(16);
-  r16.height = 26;
+  // Row 18: 個別テーマ・スケジュール一覧ヘッダー
+  const r18 = ws.getRow(18);
+  r18.height = 26;
   ['No', 'AIプロンプト / 個別テーマ指示（空欄時は上の【プロンプト】を使用）', '投稿時間', '画像パス', '有効/無効', '最終生成日時'].forEach((h, i) => {
-    const c = r16.getCell(i + 1);
+    const c = r18.getCell(i + 1);
     c.value = h;
     c.font = { name: 'Yu Gothic UI', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
     c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: i === 2 ? 'FFB45309' : 'FF5B21B6' } };
@@ -502,8 +520,8 @@ function populateAiWorksheet(ws: ExcelJS.Worksheet, theme: ThemeSheet) {
 
   const prompts = theme.tweets || [];
   const lastRow = Math.max(TEMPLATE_MAX_ROW + 10, prompts.length + 40);
-  for (let idx = 0; idx <= lastRow - 17; idx++) {
-    const rNum = 17 + idx;
+  for (let idx = 0; idx <= lastRow - 19; idx++) {
+    const rNum = 19 + idx;
     const isEven = rNum % 2 === 0;
     const baseBg = isEven ? 'FFF5F3FF' : 'FFFFFFFF';
     const timeEmptyBg = isEven ? 'FFFEF9E7' : 'FFFFFDF5';
@@ -1246,13 +1264,15 @@ export async function parseExcelFile(file: File): Promise<ParsedExcelResult> {
           }
 
           let aiPersona: string = AI_PROMPT_PROFILE_DEFS[0].defaultValue;
-          let aiTargetAudience: string = AI_PROMPT_PROFILE_DEFS[1].defaultValue;
-          let aiPostGoal: string = AI_PROMPT_PROFILE_DEFS[2].defaultValue;
-          let aiToneRules: string = AI_PROMPT_PROFILE_DEFS[3].defaultValue;
+          let aiUsp: string = AI_PROMPT_PROFILE_DEFS[1].defaultValue;
+          let aiTargetAudience: string = AI_PROMPT_PROFILE_DEFS[2].defaultValue;
+          let aiPostTheme: string = AI_PROMPT_PROFILE_DEFS[3].defaultValue;
           let aiMainPrompt: string = AI_PROMPT_PROFILE_DEFS[4].defaultValue;
-          let aiExamples: string = AI_PROMPT_PROFILE_DEFS[5].defaultValue;
-          let aiNgRules: string = AI_PROMPT_PROFILE_DEFS[6].defaultValue;
-          let aiOutputRules: string = AI_PROMPT_PROFILE_DEFS[7].defaultValue;
+          let aiPostGoal: string = AI_PROMPT_PROFILE_DEFS[5].defaultValue;
+          let aiToneRules: string = AI_PROMPT_PROFILE_DEFS[6].defaultValue;
+          let aiExamples: string = AI_PROMPT_PROFILE_DEFS[7].defaultValue;
+          let aiNgRules: string = AI_PROMPT_PROFILE_DEFS[8].defaultValue;
+          let aiOutputRules: string = AI_PROMPT_PROFILE_DEFS[9].defaultValue;
 
           if (isAiPost && row2[0]?.includes('AIエンジン') && aoa.length > 3) {
             const row3 = aoa[3] || [];
@@ -1266,15 +1286,17 @@ export async function parseExcelFile(file: File): Promise<ParsedExcelResult> {
             aiWindowLink = ['0', 'off', 'false', '無効', 'no'].includes(rawWin) ? '0' : '1';
             aiApiOrUrl = String(row3[4] || '').trim();
 
-            for (let r = 5; r < Math.min(aoa.length, 22); r++) {
+            for (let r = 5; r < Math.min(aoa.length, 25); r++) {
               const rowArr = aoa[r] || [];
-              const lbl = String(rowArr[0] || '').trim();
+              const lbl = String(rowArr[0] || '').trim().normalize('NFKC');
               const val = String(rowArr[1] ?? '');
               if (lbl === 'キャラ設定') aiPersona = val;
+              else if (lbl === '自店の強み・アピールポイント(USP)' || lbl === '自店の強み・アピールポイント') aiUsp = val;
               else if (lbl === 'ターゲット層') aiTargetAudience = val;
-              else if (lbl === '投稿の目的') aiPostGoal = val;
-              else if (lbl === '口調・文体ルール') aiToneRules = val;
+              else if (lbl === '投稿テーマ(切り口)' || lbl === '投稿テーマ') aiPostTheme = val;
               else if (lbl === 'プロンプト') aiMainPrompt = val;
+              else if (lbl === '具体的なCTA(行動喚起)' || lbl === '具体的なCTA' || lbl === '投稿の目的') aiPostGoal = val;
+              else if (lbl === '口調・文体ルール') aiToneRules = val;
               else if (lbl === 'お手本サンプル') aiExamples = val;
               else if (lbl === 'NGルール') aiNgRules = val;
               else if (lbl === '出力ルール') aiOutputRules = val;
@@ -1282,8 +1304,8 @@ export async function parseExcelFile(file: File): Promise<ParsedExcelResult> {
           }
 
           // 投稿テーブルのヘッダー行を特定（列Aの項目名「プロンプト」と誤認しないよう列B以降を判定）
-          let headerRowIdx = isAiPost ? 15 : hasThemeBanner ? 3 : 0;
-          for (let r = isAiPost ? 5 : hasThemeBanner ? 2 : 0; r < Math.min(aoa.length, 25); r++) {
+          let headerRowIdx = isAiPost ? 17 : hasThemeBanner ? 3 : 0;
+          for (let r = isAiPost ? 5 : hasThemeBanner ? 2 : 0; r < Math.min(aoa.length, 28); r++) {
             const rowVals = (aoa[r] || []).map((v) => String(v || '').trim().toLowerCase());
             const colsToCheck = rowVals.length > 1 ? rowVals.slice(1) : rowVals;
             if (
@@ -1384,10 +1406,12 @@ export async function parseExcelFile(file: File): Promise<ParsedExcelResult> {
                   aiWindowLink,
                   aiApiOrUrl,
                   aiPersona,
+                  aiUsp,
                   aiTargetAudience,
+                  aiPostTheme,
+                  aiMainPrompt,
                   aiPostGoal,
                   aiToneRules,
-                  aiMainPrompt,
                   aiExamples,
                   aiNgRules,
                   aiOutputRules,

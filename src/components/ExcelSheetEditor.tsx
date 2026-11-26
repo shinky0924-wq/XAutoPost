@@ -658,14 +658,14 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
             })}
           </div>
 
-          {/* 8段構成 AIプロンプト設定テーブル（添付画像デザイン準拠＋ターゲット層・投稿の目的追加） */}
+          {/* 10段構成 AIプロンプト設定テーブル（AIが認識しやすい順番で配列） */}
           <div className="border-t border-violet-700/60 bg-white text-slate-900">
             <div className="px-3 py-2 bg-[#4338CA] text-white flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <span className="font-bold">
-                📝 AIプロンプト構成（AIへ送信時は固定プロンプトの後に【項目名】付き・読みやすい順で自動送信）
+                📝 AIプロンプト構成（AIへ送信時は固定プロンプトの後に【項目名】付き・AIが認識しやすい順で自動送信）
               </span>
               <span className="text-indigo-100 font-mono text-[10px]">
-                固定プロンプト → 【キャラ設定】→【ターゲット層】→【投稿の目的】→【口調・文体ルール】→【プロンプト】→【お手本サンプル】→【NGルール】→【出力ルール】
+                固定プロンプト → 【キャラ設定】→【自店の強み・アピールポイント（USP）】→【ターゲット層】→【投稿テーマ（切り口）】→【プロンプト】→【具体的なCTA（行動喚起）】→【口調・文体ルール】→【お手本サンプル】→【NGルール】→【出力ルール】
               </span>
             </div>
             <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-[11px] text-slate-700 leading-relaxed">
