@@ -55,6 +55,13 @@ except Exception:
     ai_post_engine = None
     HAS_AI_ENGINE = False
 
+try:
+    import account_portability
+    HAS_PORTABILITY = True
+except Exception:
+    account_portability = None
+    HAS_PORTABILITY = False
+
 if sys.platform == "win32":
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -784,6 +791,7 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
         "ai_fallback": "",
         "ai_window_link": "1",
         "ai_api_or_url": "",
+        "ai_hashtags": "",
     }
 
     if has_theme_banner:
@@ -793,7 +801,7 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
         settings["min_interval"] = iv_min
         settings["max_interval"] = iv_max
         d1 = normalize_text(ws.cell(1, 4).value)
-        if is_ai or "有効" in d1:
+        if "有効" in d1:
             settings["enabled"] = parse_theme_active(ws.cell(2, 4).value)
             settings["memo"] = str(ws.cell(2, 5).value or "").strip()
             settings["mode"] = 1
@@ -802,40 +810,9 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
             settings["enabled"] = parse_theme_active(ws.cell(2, 5).value)
             settings["memo"] = str(ws.cell(2, 6).value or "").strip()
 
-    if is_ai and "AIエンジン" in a3:
-        eng = normalize_text(ws.cell(4, 1).value).lower()
-        if eng:
-            settings["ai_engine"] = eng
-        settings["ai_model"] = str(ws.cell(4, 2).value or "").strip()
-        settings["ai_fallback"] = str(ws.cell(4, 3).value or "").strip()
-        raw_win = normalize_text(ws.cell(4, 4).value).lower()
-        settings["ai_window_link"] = "0" if raw_win in ("0", "off", "false", "無効", "no") else "1"
-        settings["ai_api_or_url"] = str(ws.cell(4, 5).value or "").strip()
-
-        ai_lbl_map = {
-            "キャラ設定": "ai_persona",
-            "自店の強み・アピールポイント(USP)": "ai_usp",
-            "自店の強み・アピールポイント": "ai_usp",
-            "ターゲット層": "ai_target_audience",
-            "投稿テーマ(切り口)": "ai_post_theme",
-            "投稿テーマ": "ai_post_theme",
-            "プロンプト": "ai_main_prompt",
-            "具体的なCTA(行動喚起)": "ai_post_goal",
-            "具体的なCTA": "ai_post_goal",
-            "投稿の目的": "ai_post_goal",
-            "口調・文体ルール": "ai_tone_rules",
-            "お手本サンプル": "ai_examples",
-            "NGルール": "ai_ng_rules",
-            "出力ルール": "ai_output_rules",
-        }
-        for pr in range(6, min(ws.max_row, 25) + 1):
-            p_lbl = normalize_text(ws.cell(pr, 1).value)
-            if p_lbl in ai_lbl_map:
-                settings[ai_lbl_map[p_lbl]] = str(ws.cell(pr, 2).value or "").strip()
-
     header_row = None
     scan_start = (5 if is_ai else 3) if has_theme_banner else 1
-    scan_end = min(28, max(ws.max_row, 20))
+    scan_end = min(35, max(ws.max_row, 25))
     header_keywords = (
         "ツイート文章",
         "ポスト文章",
@@ -858,7 +835,139 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
             break
 
     if header_row is None:
-        header_row = (18 if is_ai else 4) if has_theme_banner else 1
+        header_row = (22 if is_ai else 4) if has_theme_banner else 1
+
+    if is_ai and "AIエンジン" in a3:
+        eng = normalize_text(ws.cell(4, 1).value).lower()
+        if eng:
+            settings["ai_engine"] = eng
+        settings["ai_model"] = str(ws.cell(4, 2).value or "").strip()
+        settings["ai_fallback"] = str(ws.cell(4, 3).value or "").strip()
+        raw_win = normalize_text(ws.cell(4, 4).value).lower()
+        settings["ai_window_link"] = "0" if raw_win in ("0", "off", "false", "無効", "no") else "1"
+        settings["ai_api_or_url"] = str(ws.cell(4, 5).value or "").strip()
+        settings["ai_hashtags"] = str(ws.cell(4, 6).value or "").strip()
+
+        ai_lbl_map = {
+            # 新14項目 (導入文〜出力ルール)
+            "00. 導入文": "ai_intro",
+            "00 導入文": "ai_intro",
+            "導入文": "ai_intro",
+            "固定プロンプト": "ai_intro",
+            "01. あなたの役割": "ai_role",
+            "01 あなたの役割": "ai_role",
+            "あなたの役割": "ai_role",
+            "02. キャラ設定": "ai_persona",
+            "02 キャラ設定": "ai_persona",
+            "キャラ設定": "ai_persona",
+            "03. ターゲット層": "ai_target_audience",
+            "03 ターゲット層": "ai_target_audience",
+            "ターゲット層": "ai_target_audience",
+            "04. ポストの目的": "ai_post_purpose",
+            "04 ポストの目的": "ai_post_purpose",
+            "ポストの目的": "ai_post_purpose",
+            "05. アカウント知識DB": "ai_knowledge",
+            "05 アカウント知識DB": "ai_knowledge",
+            "アカウント知識DB": "ai_knowledge",
+            "06. 投稿テーマ(切り口)": "ai_post_theme",
+            "06 投稿テーマ(切り口)": "ai_post_theme",
+            "投稿テーマ(切り口)": "ai_post_theme",
+            "07. 具体的なCTA(行動喚起)": "ai_post_goal",
+            "07 具体的なCTA(行動喚起)": "ai_post_goal",
+            "具体的なCTA(行動喚起)": "ai_post_goal",
+            "具体的なCTA": "ai_post_goal",
+            "08. 口調・文体ルール": "ai_tone_rules",
+            "08 口調・文体ルール": "ai_tone_rules",
+            "口調・文体ルール": "ai_tone_rules",
+            "09. 今回のポスト条件・依頼内容": "ai_post_conditions",
+            "09 今回のポスト条件・依頼内容": "ai_post_conditions",
+            "今回のポスト条件・依頼内容": "ai_post_conditions",
+            "10. ポスト作成指示": "ai_main_prompt",
+            "10 ポスト作成指示": "ai_main_prompt",
+            "ポスト作成指示": "ai_main_prompt",
+            "11. 作成方針(自動選定)": "ai_creation_policy",
+            "11 作成方針(自動選定)": "ai_creation_policy",
+            "作成方針(自動選定)": "ai_creation_policy",
+            "12. NGルール": "ai_ng_rules",
+            "12 NGルール": "ai_ng_rules",
+            "NGルール": "ai_ng_rules",
+            "13. 出力ルール": "ai_output_rules",
+            "13 出力ルール": "ai_output_rules",
+            "出力ルール": "ai_output_rules",
+            # 旧15項目・初期シート互換
+            "01. アカウントの役割・発信目的": "ai_role",
+            "アカウントの役割・発信目的": "ai_role",
+            "02. キャラクター設定": "ai_persona",
+            "キャラクター設定": "ai_persona",
+            "03. 強み・アピールポイント(USP)": "_legacy_ai_usp",
+            "強み・アピールポイント(USP)": "_legacy_ai_usp",
+            "自店の強み・アピールポイント(USP)": "_legacy_ai_usp",
+            "自店の強み・アピールポイント": "_legacy_ai_usp",
+            "04. ターゲット層・読者心理": "ai_target_audience",
+            "ターゲット層・読者心理": "ai_target_audience",
+            "05. 発信する専門知識・前提情報": "ai_knowledge",
+            "発信する専門知識・前提情報": "ai_knowledge",
+            "06. 投稿の目的・役割": "ai_post_purpose",
+            "投稿の目的・役割": "ai_post_purpose",
+            "投稿の目的": "ai_post_purpose",
+            "07. 投稿テーマ・カテゴリー": "ai_post_theme",
+            "投稿テーマ・カテゴリー": "ai_post_theme",
+            "投稿テーマ": "ai_post_theme",
+            "08. 投稿の切り口・視点": "_legacy_ai_post_angle",
+            "投稿の切り口・視点": "_legacy_ai_post_angle",
+            "09. 投稿作成ルール・構成": "ai_main_prompt",
+            "投稿作成ルール・構成": "ai_main_prompt",
+            "プロンプト": "ai_main_prompt",
+            "10. 口調・文体ルール": "ai_tone_rules",
+            "11. 情報の正確性・信頼性": "_legacy_ai_accuracy",
+            "情報の正確性・信頼性": "_legacy_ai_accuracy",
+            "12. CTA・読者への行動設計": "ai_post_goal",
+            "CTA・読者への行動設計": "ai_post_goal",
+            "13. お手本サンプル": "_legacy_ai_examples",
+            "お手本サンプル": "_legacy_ai_examples",
+            "14. NGルール": "ai_ng_rules",
+            "15. 出力ルール": "ai_output_rules",
+            "ハッシュタグ": "ai_hashtags",
+            "固定ハッシュタグ": "ai_hashtags",
+        }
+        profile_scan_end = min(ws.max_row, max(header_row - 1, 6), 30)
+        legacy_extras: dict[str, str] = {}
+        for pr in range(6, profile_scan_end + 1):
+            p_lbl = normalize_text(ws.cell(pr, 1).value).lstrip("#").strip()
+            if not p_lbl:
+                continue
+            p_lbl_sp = re.sub(r"\s+", " ", p_lbl)
+            target_key = ai_lbl_map.get(p_lbl) or ai_lbl_map.get(p_lbl_sp)
+            if not target_key:
+                stripped = re.sub(r"^\d+[\.．\s]*", "", p_lbl_sp).strip()
+                target_key = ai_lbl_map.get(stripped)
+            if target_key:
+                val_s = str(ws.cell(pr, 2).value or "").strip()
+                if target_key.startswith("_legacy_"):
+                    legacy_extras[target_key] = val_s
+                else:
+                    settings[target_key] = val_s
+
+        def _merge_legacy(dest_k: str, ext_v: str, tag: str = ""):
+            ev = str(ext_v or "").strip()
+            if not ev:
+                return
+            cur_v = str(settings.get(dest_k) or "").strip()
+            if ev in cur_v:
+                return
+            blk = f"{tag}\n{ev}".strip() if tag else ev
+            settings[dest_k] = f"{cur_v}\n\n{blk}".strip() if cur_v else blk
+
+        _merge_legacy("ai_knowledge", legacy_extras.get("_legacy_ai_usp", ""), "[強み・USP]")
+        _merge_legacy("ai_post_conditions", legacy_extras.get("_legacy_ai_post_angle", ""))
+        _merge_legacy("ai_ng_rules", legacy_extras.get("_legacy_ai_accuracy", ""))
+        old_ex_default = (
+            "例1: 朝のたった5分で今日やることを3つだけ書き出すようにしたら、1日の焦りが驚くほど減りました。全部完璧にやろうとしない方が案外うまくいきますよね✨\n"
+            "例2: 「あとでやろう」はだいたい忘れるので、2分で終わることはその場で片付けるようにしています。小さなストレスが溜まらなくておすすめです。"
+        )
+        ex_v = str(legacy_extras.get("_legacy_ai_examples", "") or "").strip()
+        if ex_v and normalize_text(ex_v) != normalize_text(old_ex_default):
+            _merge_legacy("ai_tone_rules", ex_v, "[お手本サンプル]")
 
     text_col = 2
     post_time_col = 3 if (has_theme_banner or is_ai) else None
@@ -966,11 +1075,13 @@ def load_theme_sheets(excel_path: str, handle: str = "", now_dt: datetime | None
                 pt_str = normalize_text(raw_pt)
                 raw_img = ws.cell(r, img_col).value if img_col else ""
 
+                raw_dt = ws.cell(r, date_col).value if date_col else ""
                 item = {
                     "row": r,
                     "raw_text": text,
                     "post_time": pt_str,
                     "raw_img": str(raw_img or "").strip(),
+                    "posted_at": str(raw_dt or "").strip(),
                     "status_col": status_col,
                     "date_col": date_col,
                 }
@@ -983,13 +1094,14 @@ def load_theme_sheets(excel_path: str, handle: str = "", now_dt: datetime | None
                 eligible_tweets.append(item)
 
             if is_ai and total_count == 0:
-                # 下段プロンプト行が空の場合でも、上の8段設定【プロンプト】等から自動生成可能にする
-                fallback_prompt = st.get("ai_main_prompt") or st.get("memo") or ""
+                # 下段プロンプト行が空の場合でも、上の設定（導入文〜出力ルール）から自動生成可能にする（空欄にはメモを混入しない）
+                fallback_prompt = st.get("ai_main_prompt") or ""
                 synthetic = {
                     "row": None,
                     "raw_text": fallback_prompt,
                     "post_time": "",
                     "raw_img": "",
+                    "posted_at": "",
                     "status_col": status_col,
                     "date_col": date_col,
                 }
@@ -1010,6 +1122,118 @@ def load_theme_sheets(excel_path: str, handle: str = "", now_dt: datetime | None
     except Exception as e:
         logger.error(f"テーマ読み込みエラー ({os.path.basename(excel_path)}): {e}")
     return themes
+
+
+def _parse_posted_at_dt(val: str) -> datetime | None:
+    s = str(val or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M", "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except Exception:
+            pass
+    try:
+        return datetime.fromisoformat(s)
+    except Exception:
+        return None
+
+
+def _pick_target_tweet(theme: dict) -> dict:
+    """
+    投稿モードに応じて次の1件を選択する。
+    - mode == 1 (ランダム): eligibleからランダム選択
+    - mode == 0 (上から順) かつ AIシート:
+      「最終生成日時」が未入力の行を上から優先し、全行に日時が入った後は最も古い日時の行を選ぶため、
+      最終行が終わると自動で1行目へ戻ってループする。
+    """
+    eligible = theme["eligible_tweets"]
+    mode = theme.get("settings", {}).get("mode", 1)
+    if mode == 1:
+        return random.choice(eligible)
+    if theme.get("is_ai") and len(eligible) > 1:
+        def _ai_seq_key(item: dict):
+            dt = _parse_posted_at_dt(item.get("posted_at", ""))
+            row_num = int(item.get("row") or 0)
+            if dt is None:
+                return (0, datetime.min, row_num)
+            return (1, dt, row_num)
+        return min(eligible, key=_ai_seq_key)
+    return eligible[0]
+
+
+def _peek_next_target_tweet(theme: dict, current_tweet: dict) -> tuple[dict | None, str]:
+    """
+    今回の投稿が完了したあと、次回どの行が選ばれるかを予測して (next_item, note) を返す。
+    """
+    eligible = theme.get("eligible_tweets") or []
+    mode = theme.get("settings", {}).get("mode", 1)
+    if mode == 1:
+        return None, f"ランダム選択（候補 {len(eligible)} 件から抽選）"
+    if theme.get("is_ai"):
+        if len(eligible) <= 1:
+            return (eligible[0] if eligible else None), ("1件ループ" if eligible else "候補なし")
+
+        cur_row = current_tweet.get("row")
+        def _sim_key(item: dict):
+            if item is current_tweet or (cur_row is not None and item.get("row") == cur_row):
+                # 今回分が完了して最新日時になった状態をシミュレート
+                return (1, datetime.max, int(item.get("row") or 0))
+            dt = _parse_posted_at_dt(item.get("posted_at", ""))
+            row_num = int(item.get("row") or 0)
+            if dt is None:
+                return (0, datetime.min, row_num)
+            return (1, dt, row_num)
+
+        nxt = min(eligible, key=_sim_key)
+        return nxt, ""
+
+    # 固定ポスト (0: 上から順)
+    rest = [it for it in eligible if it is not current_tweet]
+    if rest:
+        return rest[0], ""
+    return None, "なし（今回で残り未投稿0件）"
+
+
+def _format_theme_item_for_log(item: dict | None, eligible: list[dict] | None = None) -> str:
+    if not item:
+        return "-"
+    raw = str(item.get("raw_text") or "").strip()
+    m_theme = re.search(r"【今回の発信テーマ】\s*(.+)", raw)
+    m_topic = re.search(r"【今回の切り口・トピック】\s*(.+)", raw)
+    if m_theme and m_topic:
+        summary = f"{m_topic.group(1).strip()}（{m_theme.group(1).strip()}）"
+    elif m_topic:
+        summary = m_topic.group(1).strip()
+    elif m_theme:
+        summary = m_theme.group(1).strip()
+    else:
+        one_line = " ／ ".join(ln.strip() for ln in raw.splitlines() if ln.strip())
+        summary = one_line[:70] + ("..." if len(one_line) > 70 else "")
+
+    idx_lbl = ""
+    if eligible:
+        for i, it in enumerate(eligible, start=1):
+            if it is item or (item.get("row") is not None and it.get("row") == item.get("row")):
+                idx_lbl = f"{i}/{len(eligible)} "
+                break
+    row_num = item.get("row")
+    row_lbl = f"行{row_num}" if row_num else "メモ指示"
+    return f"[{idx_lbl}{row_lbl}] {summary}"
+
+
+def _log_current_and_next_theme(handle: str, sheet_name: str, theme: dict, target_tweet: dict) -> None:
+    eligible = theme.get("eligible_tweets") or []
+    cur_desc = _format_theme_item_for_log(target_tweet, eligible)
+    nxt_item, nxt_note = _peek_next_target_tweet(theme, target_tweet)
+    if nxt_item is not None:
+        nxt_desc = _format_theme_item_for_log(nxt_item, eligible)
+        if nxt_note:
+            nxt_desc = f"{nxt_desc} ({nxt_note})"
+    else:
+        nxt_desc = nxt_note or "未定"
+    logger.info(f"🎯 [{handle}] シート「{sheet_name}」 今のテーマ -> {cur_desc}")
+    logger.info(f"⏭️ [{handle}] シート「{sheet_name}」 次のテーマ -> {nxt_desc}")
 
 
 def update_excel_status(excel_path: str, sheet_name: str, row_idx: int, status_col: int, date_col: int, status_text: str):
@@ -1443,6 +1667,11 @@ def _launch_browser_via_cdp_fallback(p, session_dir: str):
 
 
 def launch_browser_safely(p, session_dir):
+    if HAS_PORTABILITY:
+        try:
+            account_portability.prepare_profile_before_launch(session_dir, logger=logger)
+        except Exception as reb_pre_err:
+            logger.warning(f"⚠️ [ポータブル移行準備エラー] {reb_pre_err}")
     _cleanup_stale_session_locks(session_dir, force_kill=False)
     kwargs = {
         "user_data_dir": session_dir,
@@ -1467,6 +1696,11 @@ def launch_browser_safely(p, session_dir):
             ctx = p.chromium.launch_persistent_context(**kwargs, **ch_kwargs)
             if _is_context_alive(ctx):
                 logger.info(f"🌐 [ブラウザ起動] {ch_label} を使用します。")
+                if HAS_PORTABILITY:
+                    try:
+                        account_portability.complete_profile_rebind_if_needed(ctx, session_dir, logger=logger)
+                    except Exception as reb_err:
+                        logger.warning(f"⚠️ [DPAPI再バインド警告] {reb_err}")
                 return ctx
             logger.warning(f"⚠️ [ブラウザ起動] {ch_label} が起動直後に終了したため別方式へ切り替えます。")
             try:
@@ -1479,7 +1713,13 @@ def launch_browser_safely(p, session_dir):
             _cleanup_stale_session_locks(session_dir, force_kill=True)
             cleaned_force = True
 
-    return _launch_browser_via_cdp_fallback(p, session_dir)
+    ctx = _launch_browser_via_cdp_fallback(p, session_dir)
+    if HAS_PORTABILITY:
+        try:
+            account_portability.complete_profile_rebind_if_needed(ctx, session_dir, logger=logger)
+        except Exception as reb_err:
+            logger.warning(f"⚠️ [DPAPI再バインド警告] {reb_err}")
+    return ctx
 
 
 def _has_cmd_special_chars(p: str) -> bool:
@@ -1833,12 +2073,55 @@ def safe_run():
                             if is_stop_requested():
                                 break
 
-                            target_tweet = random.choice(eligible) if st["mode"] == 1 else eligible[0]
+                            target_tweet = _pick_target_tweet(theme)
+                            selected_box_theme = ""
+                            box_theme_src = ""
+                            theme_state_key = f"{clean_id}::{sheet_name}"
+                            if is_ai_theme and HAS_AI_ENGINE and not ai_post_engine.is_explicit_theme_row(target_tweet.get("raw_text", "")):
+                                _tb = str(st.get("ai_post_theme") or "").strip()
+                                _cb = str(st.get("ai_post_conditions") or "").strip()
+                                if ai_post_engine.extract_theme_candidates(_tb):
+                                    box_theme_src = _tb
+                                elif ai_post_engine.extract_theme_candidates(_cb):
+                                    box_theme_src = _cb
+                                if box_theme_src:
+                                    selected_box_theme, box_idx, box_total, nxt_box_theme = ai_post_engine.get_next_ai_theme_from_box(
+                                        box_theme_src,
+                                        state_key=theme_state_key,
+                                        app_dir=get_app_dir(),
+                                        advance=False,
+                                    )
+                                    cur_sum = ai_post_engine.format_theme_item_summary(selected_box_theme)
+                                    nxt_sum = ai_post_engine.format_theme_item_summary(nxt_box_theme)
+                                    nxt_idx = (box_idx % box_total) + 1
+                                    cur_slot = ai_post_engine.get_theme_slot_label(box_theme_src, box_idx - 1)
+                                    nxt_slot = ai_post_engine.get_theme_slot_label(box_theme_src, nxt_idx - 1)
+                                    cur_slot_s = f" {cur_slot}" if cur_slot else ""
+                                    nxt_slot_s = f" {nxt_slot}" if nxt_slot else ""
+                                    logger.info(f"🎯 [{handle}] シート「{sheet_name}」 今のテーマ -> [{box_idx}/{box_total}{cur_slot_s}] {cur_sum}")
+                                    logger.info(f"⏭️ [{handle}] シート「{sheet_name}」 次のテーマ -> [{nxt_idx}/{box_total}{nxt_slot_s}] {nxt_sum}")
+                            if not selected_box_theme:
+                                _log_current_and_next_theme(handle, sheet_name, theme, target_tweet)
 
+                            selected_hashtag = ""
+                            hashtag_state_key = f"{clean_id}::{sheet_name}"
                             if is_ai_theme:
                                 if not HAS_AI_ENGINE:
                                     logger.error(f"❌ [{handle}] AIエンジンモジュール(ai_post_engine.py)が読み込めません。")
                                     continue
+                                raw_hashtags = st.get("ai_hashtags", "")
+                                if raw_hashtags:
+                                    selected_hashtag, tag_idx, tag_total, nxt_tag = ai_post_engine.get_next_ai_hashtag(
+                                        raw_hashtags,
+                                        state_key=hashtag_state_key,
+                                        app_dir=get_app_dir(),
+                                        advance=False,
+                                    )
+                                    if selected_hashtag:
+                                        logger.info(
+                                            f"🏷️ [{handle} / {sheet_name}] 今回のハッシュタグ -> {selected_hashtag} "
+                                            f"({tag_idx}/{tag_total}件目 / 次回: {nxt_tag})"
+                                        )
                                 prompt_src = replace_dynamic_tags(expand_spintax(target_tweet["raw_text"]))
                                 try:
                                     write_bot_status(clean_id, f"{sheet_name}(AI生成中)", next_post_times)
@@ -1849,8 +2132,17 @@ def safe_run():
                                         clean_id=clean_id,
                                         app_dir=get_app_dir(),
                                         logger=logger,
+                                        selected_hashtag=selected_hashtag,
+                                        sheet_name=sheet_name,
+                                        selected_theme_item=selected_box_theme or None,
                                     )
                                     target_text = replace_dynamic_tags(generated_txt)
+                                    if not target_text.strip() or ai_post_engine.is_ai_refusal_response(target_text):
+                                        raise ai_post_engine.AIRefusalError(f"生成拒否/スキップ出力のため投稿を中止しました: {target_text[:60]}")
+                                    if ai_post_engine.is_search_or_loading_output(target_text):
+                                        raise RuntimeError(f"AIがWeb検索・生成中の状態のためXへの投稿を中止しました: {target_text[:60]}")
+                                    if selected_hashtag:
+                                        target_text = ai_post_engine.apply_hashtag_to_post(target_text, selected_hashtag)
                                     logger.info(f"✨ [{handle}] AI生成完了 ({used_eng}): {target_text[:45]}...")
                                 except Exception as ai_err:
                                     logger.error(f"❌ [{handle}] テーマ「{sheet_name}」AI生成失敗: {ai_err}")
@@ -1904,12 +2196,33 @@ def safe_run():
                                             target_tweet.get("row"), target_tweet["status_col"], target_tweet["date_col"],
                                             "有効"
                                         )
+                                        if selected_hashtag and HAS_AI_ENGINE:
+                                            ai_post_engine.advance_ai_hashtag(
+                                                st.get("ai_hashtags", ""),
+                                                state_key=hashtag_state_key,
+                                                app_dir=get_app_dir(),
+                                            )
+                                        if selected_box_theme and box_theme_src and HAS_AI_ENGINE:
+                                            ai_post_engine.advance_ai_theme_from_box(
+                                                box_theme_src,
+                                                state_key=theme_state_key,
+                                                app_dir=get_app_dir(),
+                                            )
                                     else:
                                         update_excel_status(
                                             excel_path, sheet_name,
                                             target_tweet["row"], target_tweet["status_col"], target_tweet["date_col"],
                                             "posted"
                                         )
+                                    if HAS_PORTABILITY:
+                                        try:
+                                            account_portability.save_portable_session_from_context(
+                                                context, page, session_dir,
+                                                check_suspension_fn=check_suspension_or_lock,
+                                                logger=logger,
+                                            )
+                                        except Exception as ps_err:
+                                            logger.warning(f"⚠️ [ポータブルセッション保存警告] {ps_err}")
                                 else:
                                     if not is_ai_theme:
                                         update_excel_status(
@@ -2021,17 +2334,61 @@ def run_single_test(target_account: str, target_theme: str = ""):
         for t in themes:
             if t["eligible_tweets"]:
                 chosen_theme = t
-                chosen_tweet = random.choice(t["eligible_tweets"]) if t["settings"]["mode"] == 1 else t["eligible_tweets"][0]
+                chosen_tweet = _pick_target_tweet(t)
                 break
 
         if not chosen_theme or not chosen_tweet:
             logger.warning(f"⚠️ [{acc['handle']}] テスト投稿可能な未投稿ポストがありません（投稿時間外または全件投稿済み）。")
             return
 
+        selected_box_theme = ""
+        box_theme_src = ""
+        theme_state_key = f"{acc['clean_id']}::{chosen_theme['sheet_name']}"
+        if chosen_theme.get("is_ai") and HAS_AI_ENGINE and not ai_post_engine.is_explicit_theme_row(chosen_tweet.get("raw_text", "")):
+            _tb = str(chosen_theme["settings"].get("ai_post_theme") or "").strip()
+            _cb = str(chosen_theme["settings"].get("ai_post_conditions") or "").strip()
+            if ai_post_engine.extract_theme_candidates(_tb):
+                box_theme_src = _tb
+            elif ai_post_engine.extract_theme_candidates(_cb):
+                box_theme_src = _cb
+            if box_theme_src:
+                selected_box_theme, box_idx, box_total, nxt_box_theme = ai_post_engine.get_next_ai_theme_from_box(
+                    box_theme_src,
+                    state_key=theme_state_key,
+                    app_dir=get_app_dir(),
+                    advance=False,
+                )
+                cur_sum = ai_post_engine.format_theme_item_summary(selected_box_theme)
+                nxt_sum = ai_post_engine.format_theme_item_summary(nxt_box_theme)
+                nxt_idx = (box_idx % box_total) + 1
+                cur_slot = ai_post_engine.get_theme_slot_label(box_theme_src, box_idx - 1)
+                nxt_slot = ai_post_engine.get_theme_slot_label(box_theme_src, nxt_idx - 1)
+                cur_slot_s = f" {cur_slot}" if cur_slot else ""
+                nxt_slot_s = f" {nxt_slot}" if nxt_slot else ""
+                logger.info(f"🎯 [{acc['handle']}] シート「{chosen_theme['sheet_name']}」 今のテーマ -> [{box_idx}/{box_total}{cur_slot_s}] {cur_sum}")
+                logger.info(f"⏭️ [{acc['handle']}] シート「{chosen_theme['sheet_name']}」 次のテーマ -> [{nxt_idx}/{box_total}{nxt_slot_s}] {nxt_sum}")
+        if not selected_box_theme:
+            _log_current_and_next_theme(acc["handle"], chosen_theme["sheet_name"], chosen_theme, chosen_tweet)
+
+        selected_hashtag = ""
+        hashtag_state_key = f"{acc['clean_id']}::{chosen_theme['sheet_name']}"
         if chosen_theme.get("is_ai"):
             if not HAS_AI_ENGINE:
                 logger.error("❌ ai_post_engine.py が見つからないためAIテスト投稿できません。")
                 return
+            raw_hashtags = chosen_theme["settings"].get("ai_hashtags", "")
+            if raw_hashtags:
+                selected_hashtag, tag_idx, tag_total, nxt_tag = ai_post_engine.get_next_ai_hashtag(
+                    raw_hashtags,
+                    state_key=hashtag_state_key,
+                    app_dir=get_app_dir(),
+                    advance=False,
+                )
+                if selected_hashtag:
+                    logger.info(
+                        f"🏷️ [{acc['handle']} / {chosen_theme['sheet_name']}] 今回のハッシュタグ -> {selected_hashtag} "
+                        f"({tag_idx}/{tag_total}件目 / 次回: {nxt_tag})"
+                    )
             prompt_src = replace_dynamic_tags(expand_spintax(chosen_tweet["raw_text"]))
             generated_txt, used_eng = ai_post_engine.generate_ai_post(
                 prompt_instruction=prompt_src,
@@ -2040,11 +2397,22 @@ def run_single_test(target_account: str, target_theme: str = ""):
                 clean_id=acc["clean_id"],
                 app_dir=get_app_dir(),
                 logger=logger,
+                selected_hashtag=selected_hashtag,
+                sheet_name=chosen_theme["sheet_name"],
+                selected_theme_item=selected_box_theme or None,
             )
             if is_stop_requested():
                 logger.info("🛑 停止指示によりテスト投稿を中断しました。")
                 return
             target_text = replace_dynamic_tags(generated_txt)
+            if not target_text.strip() or ai_post_engine.is_ai_refusal_response(target_text):
+                logger.error(f"🚫 AI生成が拒否またはスキップされたためテスト投稿を中止しました: {target_text[:60]}")
+                return
+            if ai_post_engine.is_search_or_loading_output(target_text):
+                logger.error(f"⏳ AIがWeb検索・生成中の状態のためXへのテスト投稿を中止しました: {target_text[:60]}")
+                return
+            if selected_hashtag:
+                target_text = ai_post_engine.apply_hashtag_to_post(target_text, selected_hashtag)
             logger.info(f"✨ AIテスト生成 ({used_eng}): {target_text[:45]}...")
         else:
             target_text = replace_dynamic_tags(expand_spintax(chosen_tweet["raw_text"]))
@@ -2072,12 +2440,33 @@ def run_single_test(target_account: str, target_theme: str = ""):
                             chosen_tweet.get("row"), chosen_tweet["status_col"], chosen_tweet["date_col"],
                             "有効"
                         )
+                        if selected_hashtag and HAS_AI_ENGINE:
+                            ai_post_engine.advance_ai_hashtag(
+                                chosen_theme["settings"].get("ai_hashtags", ""),
+                                state_key=hashtag_state_key,
+                                app_dir=get_app_dir(),
+                            )
+                        if selected_box_theme and box_theme_src and HAS_AI_ENGINE:
+                            ai_post_engine.advance_ai_theme_from_box(
+                                box_theme_src,
+                                state_key=theme_state_key,
+                                app_dir=get_app_dir(),
+                            )
                     else:
                         update_excel_status(
                             excel_path, chosen_theme["sheet_name"],
                             chosen_tweet["row"], chosen_tweet["status_col"], chosen_tweet["date_col"],
                             "posted"
                         )
+                    if HAS_PORTABILITY:
+                        try:
+                            account_portability.save_portable_session_from_context(
+                                context, page, session_dir,
+                                check_suspension_fn=check_suspension_or_lock,
+                                logger=logger,
+                            )
+                        except Exception as ps_err:
+                            logger.warning(f"⚠️ [ポータブルセッション保存警告] {ps_err}")
                     logger.info("✅ 1件テスト投稿が完了しました！")
                 elif res == "aborted":
                     logger.info("🛑 テスト投稿を中断しました。")
@@ -2150,6 +2539,12 @@ def run_session_check():
             detail = ""
             context = None
             try:
+                if HAS_PORTABILITY:
+                    try:
+                        account_portability.prepare_profile_before_launch(sdir, logger=logger)
+                    except Exception as reb_pre_err:
+                        logger.warning(f"⚠️ [{cid}] ポータブル移行準備エラー: {reb_pre_err}")
+                _cleanup_stale_session_locks(sdir, force_kill=False)
                 kwargs = {
                     "user_data_dir": sdir,
                     "headless": True,
@@ -2160,6 +2555,12 @@ def run_session_check():
                     context = p.chromium.launch_persistent_context(**kwargs, channel="chrome")
                 except Exception:
                     context = p.chromium.launch_persistent_context(**kwargs)
+
+                if HAS_PORTABILITY:
+                    try:
+                        account_portability.complete_profile_rebind_if_needed(context, sdir, logger=logger)
+                    except Exception as reb_err:
+                        logger.warning(f"⚠️ [{cid}] DPAPI再バインド警告: {reb_err}")
 
                 page = context.pages[0] if len(context.pages) > 0 else context.new_page()
                 apply_media_blocking(page)
@@ -2179,6 +2580,15 @@ def run_session_check():
                 else:
                     status_label = "ログイン済み"
                     detail = "OK"
+                    if HAS_PORTABILITY:
+                        try:
+                            account_portability.save_portable_session_from_context(
+                                context, page, sdir,
+                                check_suspension_fn=check_suspension_or_lock,
+                                logger=logger,
+                            )
+                        except Exception as ps_err:
+                            logger.warning(f"⚠️ [{cid}] ポータブルセッション保存警告: {ps_err}")
             except Exception as ce:
                 err_s = str(ce)
                 if "in use" in err_s.lower() or "lock" in err_s.lower() or "singleton" in err_s.lower():
@@ -2205,17 +2615,169 @@ def run_session_check():
     logger.info("✅ 全プロファイルチェック完了！")
 
 
+def _update_single_session_status(clean_id: str, status_label: str, detail: str):
+    status_path = os.path.join(get_app_dir(), "session_status.json")
+    results = {}
+    if os.path.exists(status_path):
+        try:
+            with open(status_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                results = loaded
+        except Exception:
+            results = {}
+    results[clean_id.lstrip("_").lower()] = {
+        "status": status_label,
+        "detail": detail,
+        "checked_at": datetime.now().strftime("%Y/%m/%d %H:%M:%S"),
+    }
+    try:
+        with open(status_path, "w", encoding="utf-8") as f:
+            json.dump(results, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def run_profile_rebind(target_profile: str):
+    """手動Chrome起動前などに portable_session.json を現環境のDPAPI Chrome DBへ事前再バインドする"""
+    if not HAS_PORTABILITY:
+        logger.warning("⚠️ account_portability.py が見つかりません。")
+        return
+    clean_id = sanitize_filename_part(target_profile)
+    sdir = resolve_session_dir(clean_id)
+    need, reason = account_portability.should_rebind_profile(sdir)
+    if not need:
+        return
+
+    logger.info(f"🔄 [{clean_id}] 再バインド開始 ({reason})")
+    fix_playwright_windows_driver()
+    account_portability.prepare_profile_before_launch(sdir, logger=logger)
+    _cleanup_stale_session_locks(sdir, force_kill=False)
+
+    with sync_playwright() as p:
+        context = None
+        try:
+            kwargs = {
+                "user_data_dir": sdir,
+                "headless": True,
+                "viewport": {"width": 1280, "height": 800},
+                "args": ["--disable-blink-features=AutomationControlled"],
+            }
+            try:
+                context = p.chromium.launch_persistent_context(**kwargs, channel="chrome")
+            except Exception:
+                context = p.chromium.launch_persistent_context(**kwargs)
+
+            account_portability.complete_profile_rebind_if_needed(context, sdir, logger=logger)
+            page = context.pages[0] if len(context.pages) > 0 else context.new_page()
+            apply_media_blocking(page)
+            try:
+                page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=20000)
+                time.sleep(2.0)
+                cur_url = (page.url or "").lower()
+                susp = check_suspension_or_lock(page)
+                if susp:
+                    _update_single_session_status(clean_id, "凍結/制限", susp)
+                elif "login" in cur_url or "flow/login" in cur_url:
+                    _update_single_session_status(clean_id, "要ログイン", "再バインド後にログイン画面を確認")
+                else:
+                    _update_single_session_status(clean_id, "ログイン済み", "再バインド完了")
+                    account_portability.save_portable_session_from_context(
+                        context, page, sdir,
+                        check_suspension_fn=check_suspension_or_lock,
+                        logger=logger,
+                    )
+            except Exception as nav_e:
+                logger.warning(f"⚠️ [{clean_id}] 再バインド後の確認遷移エラー: {nav_e}")
+        finally:
+            if context:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+
+
+def run_profile_session_capture(target_profile: str):
+    """手動Chrome終了後などに portable_session.json を安全ガード付きで更新保存する"""
+    if not HAS_PORTABILITY:
+        logger.warning("⚠️ account_portability.py が見つかりません。")
+        return
+    clean_id = sanitize_filename_part(target_profile)
+    sdir = resolve_session_dir(clean_id)
+    if not os.path.isdir(sdir):
+        return
+
+    logger.info(f"💾 [{clean_id}] ポータブルセッションを確認・保存中...")
+    fix_playwright_windows_driver()
+    account_portability.prepare_profile_before_launch(sdir, logger=logger)
+    _cleanup_stale_session_locks(sdir, force_kill=False)
+
+    with sync_playwright() as p:
+        context = None
+        try:
+            kwargs = {
+                "user_data_dir": sdir,
+                "headless": True,
+                "viewport": {"width": 1280, "height": 800},
+                "args": ["--disable-blink-features=AutomationControlled"],
+            }
+            try:
+                context = p.chromium.launch_persistent_context(**kwargs, channel="chrome")
+            except Exception:
+                context = p.chromium.launch_persistent_context(**kwargs)
+
+            account_portability.complete_profile_rebind_if_needed(context, sdir, logger=logger)
+            page = context.pages[0] if len(context.pages) > 0 else context.new_page()
+            apply_media_blocking(page)
+            page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=25000)
+            time.sleep(2.5)
+
+            cur_url = (page.url or "").lower()
+            susp = check_suspension_or_lock(page)
+            if susp:
+                _update_single_session_status(clean_id, "凍結/制限", susp)
+                logger.info(f"🛡️ [{clean_id}] 凍結/制限状態のため portable_session.json の上書きを保護しました。")
+            elif "login" in cur_url or "flow/login" in cur_url:
+                _update_single_session_status(clean_id, "要ログイン", "未ログイン")
+                logger.info(f"🛡️ [{clean_id}] 未ログイン状態のため portable_session.json の上書きを保護しました。")
+            else:
+                ok, msg = account_portability.save_portable_session_from_context(
+                    context, page, sdir,
+                    check_suspension_fn=check_suspension_or_lock,
+                    logger=logger,
+                )
+                if ok:
+                    _update_single_session_status(clean_id, "ログイン済み", "OK")
+                else:
+                    _update_single_session_status(clean_id, "要確認", msg)
+        except Exception as ce:
+            logger.warning(f"⚠️ [{clean_id}] セッション保存確認エラー: {ce}")
+        finally:
+            if context:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="X Browser Auto Tweet Bot")
     parser.add_argument("--test-account", type=str, default="", help="指定アカウントのみ1件テスト投稿")
     parser.add_argument("--test-theme", type=str, default="", help="テスト投稿時の対象テーマシート名")
     parser.add_argument("--check-sessions", action="store_true", help="全プロファイルのログイン状態をチェック")
+    parser.add_argument("--rebind-profile", type=str, default="", help="指定プロファイルのDPAPI移行再バインドを実行")
+    parser.add_argument("--save-session", type=str, default="", help="指定プロファイルのポータブルセッションを保存")
     args, _unknown = parser.parse_known_args()
 
+    is_utility_cmd = bool(args.check_sessions or args.test_account or args.rebind_profile or args.save_session)
     try:
         if args.check_sessions:
             run_session_check()
+        elif args.rebind_profile:
+            run_profile_rebind(args.rebind_profile)
+        elif args.save_session:
+            run_profile_session_capture(args.save_session)
         elif args.test_account:
             run_single_test(args.test_account, args.test_theme)
         else:
@@ -2223,7 +2785,7 @@ def main():
     except Exception as e:
         logger.critical(f"重大なエラーが発生しました: {e}")
         logger.critical(traceback.format_exc())
-        if not args.check_sessions and not args.test_account:
+        if not is_utility_cmd:
             print("\n" + "=" * 60)
             print("エラーが発生したため停止しました。")
             print("キーを押すと画面を閉じます...")

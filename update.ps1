@@ -166,7 +166,7 @@ if ($portableDir) {
     }
 
     # 必要な最小限の実行・GUIファイルのみ配置（START_ROTATION.vbs等の重複・不要ファイルは生成しない）
-    foreach ($helperFile in @("auto_tweet_playwright.py", "ai_post_engine.py", "update_themes_excel.py", "x_bot_gui.py", "X_BOT_GUI.vbs", "STOP_BOT.vbs")) {
+    foreach ($helperFile in @("auto_tweet_playwright.py", "ai_post_engine.py", "account_portability.py", "update_themes_excel.py", "x_bot_gui.py", "X_BOT_GUI.vbs", "STOP_BOT.vbs")) {
         if (Test-Path $helperFile) {
             Copy-Item $helperFile -Destination (Join-Path $portableDir $helperFile) -Force
         }

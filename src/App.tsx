@@ -25,11 +25,16 @@ function backfillAiPromptFields(list: AccountConfig[]): AccountConfig[] {
     const nextThemes = acc.themes.map((th) => {
       if (!th.isAiPost && !th.name.toLowerCase().startsWith('aiポスト')) return th;
       if (
+        th.aiRolePurpose !== undefined &&
         th.aiPersona !== undefined &&
         th.aiUsp !== undefined &&
         th.aiTargetAudience !== undefined &&
+        th.aiKnowledge !== undefined &&
+        th.aiPostPurpose !== undefined &&
         th.aiPostTheme !== undefined &&
+        th.aiPostAngle !== undefined &&
         th.aiMainPrompt !== undefined &&
+        th.aiAccuracyRules !== undefined &&
         th.aiPostGoal !== undefined
       ) {
         return th;
@@ -38,13 +43,18 @@ function backfillAiPromptFields(list: AccountConfig[]): AccountConfig[] {
       return {
         ...th,
         isAiPost: true,
+        aiRolePurpose: th.aiRolePurpose ?? defMap.aiRolePurpose,
         aiPersona: th.aiPersona ?? defMap.aiPersona,
         aiUsp: th.aiUsp ?? defMap.aiUsp,
         aiTargetAudience: th.aiTargetAudience ?? defMap.aiTargetAudience,
+        aiKnowledge: th.aiKnowledge ?? defMap.aiKnowledge,
+        aiPostPurpose: th.aiPostPurpose ?? defMap.aiPostPurpose,
         aiPostTheme: th.aiPostTheme ?? defMap.aiPostTheme,
+        aiPostAngle: th.aiPostAngle ?? defMap.aiPostAngle,
         aiMainPrompt: th.aiMainPrompt ?? defMap.aiMainPrompt,
-        aiPostGoal: th.aiPostGoal ?? defMap.aiPostGoal,
         aiToneRules: th.aiToneRules ?? defMap.aiToneRules,
+        aiAccuracyRules: th.aiAccuracyRules ?? defMap.aiAccuracyRules,
+        aiPostGoal: th.aiPostGoal ?? defMap.aiPostGoal,
         aiExamples: th.aiExamples ?? defMap.aiExamples,
         aiNgRules: th.aiNgRules ?? defMap.aiNgRules,
         aiOutputRules: th.aiOutputRules ?? defMap.aiOutputRules,

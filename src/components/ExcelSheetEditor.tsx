@@ -16,6 +16,8 @@ import {
   Check,
   Sparkles,
   Bot,
+  Shuffle,
+  X,
 } from 'lucide-react';
 import { AccountConfig, AI_ENGINES, ThemeSheet, TweetItem } from '../types';
 import {
@@ -26,6 +28,8 @@ import {
   downloadAccountMultiTabExcel,
   getAccountThemes,
   parseExcelFile,
+  parseInterleavedThemePrompts,
+  replaceThemeSectionInPrompt,
 } from '../utils/excelHelper';
 import { isTimeInRanges } from '../utils/timeFilter';
 
@@ -50,8 +54,97 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
   const [renameDraft, setRenameDraft] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [showThemeExpander, setShowThemeExpander] = useState(false);
+  const [expanderSourceText, setExpanderSourceText] = useState('');
+  const [expanderSetSequential, setExpanderSetSequential] = useState(true);
+  const [expanderCleanPrompt, setExpanderCleanPrompt] = useState(true);
+  const [expanderReplaceRows, setExpanderReplaceRows] = useState(true);
 
   const activeTheme = themes.find((t) => t.id === activeThemeId) || themes[0];
+
+  const expanderPreview = useMemo(
+    () => parseInterleavedThemePrompts(expanderSourceText),
+    [expanderSourceText]
+  );
+
+  const detectedMainPromptThemes = useMemo(() => {
+    const themeParsed = parseInterleavedThemePrompts(String(activeTheme?.aiPostTheme || ''));
+    if (themeParsed.categories.length >= 2 && themeParsed.prompts.length >= 2) {
+      return { ...themeParsed, sourceLabel: '投稿テーマ' as const };
+    }
+    const promptParsed = parseInterleavedThemePrompts(String(activeTheme?.aiMainPrompt || ''));
+    return { ...promptParsed, sourceLabel: 'プロンプト' as const };
+  }, [activeTheme?.aiPostTheme, activeTheme?.aiMainPrompt]);
+
+  const handleOneClickExpandFromMainPrompt = () => {
+    if (!activeTheme || detectedMainPromptThemes.prompts.length < 2) return;
+    const added: TweetItem[] = detectedMainPromptThemes.prompts.map((txt, idx) => ({
+      id: idx + 1,
+      text: txt,
+      post_time: '',
+      image_path: '',
+      status: 'pending',
+      posted_at: '',
+    }));
+    const patch: Partial<ThemeSheet> = {
+      tweets: added,
+      tweetOrderMode: 0,
+    };
+    const cleaned = replaceThemeSectionInPrompt(String(activeTheme.aiMainPrompt || ''));
+    if (cleaned.changed) {
+      patch.aiMainPrompt = cleaned.text;
+    }
+    handleUpdateActiveTheme(patch);
+  };
+
+  const handleOpenThemeExpander = () => {
+    const curTheme = String(activeTheme?.aiPostTheme || '');
+    const curPrompt = String(activeTheme?.aiMainPrompt || '');
+    if (curTheme && (curTheme.includes('\n') || curTheme.includes('###') || curTheme.includes('発信テーマ') || curTheme.includes('A.'))) {
+      setExpanderSourceText(curTheme);
+    } else if (curPrompt && (curPrompt.includes('###') || curPrompt.includes('発信テーマ'))) {
+      setExpanderSourceText(curPrompt);
+    } else {
+      setExpanderSourceText('');
+    }
+    setShowThemeExpander(true);
+  };
+
+  const handleApplyExpandedThemes = () => {
+    if (!activeTheme || expanderPreview.prompts.length === 0) return;
+    const baseTweets: TweetItem[] = expanderReplaceRows ? [] : [...activeTheme.tweets];
+    const startId = baseTweets.reduce((mx, t) => Math.max(mx, t.id), 0) + 1;
+    const added: TweetItem[] = expanderPreview.prompts.map((txt, idx) => ({
+      id: startId + idx,
+      text: txt,
+      post_time: '',
+      image_path: '',
+      status: 'pending',
+      posted_at: '',
+    }));
+
+    const patch: Partial<ThemeSheet> = {
+      tweets: [...baseTweets, ...added],
+    };
+    if (expanderSetSequential) {
+      patch.tweetOrderMode = 0;
+    }
+    if (expanderCleanPrompt && activeTheme.aiMainPrompt) {
+      const cleaned = replaceThemeSectionInPrompt(activeTheme.aiMainPrompt);
+      if (cleaned.changed) {
+        patch.aiMainPrompt = cleaned.text;
+      }
+    }
+    handleUpdateActiveTheme(patch);
+    setShowThemeExpander(false);
+  };
+
+  const handleResetAiTimestamps = () => {
+    if (!activeTheme || !activeTheme.isAiPost) return;
+    handleUpdateActiveTheme({
+      tweets: activeTheme.tweets.map((t) => ({ ...t, posted_at: '' })),
+    });
+  };
 
   const calculateTwitterLength = (text: string): number => {
     let len = 0;
@@ -491,13 +584,14 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
             </span>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-xs border-collapse min-w-[820px]">
+            <table className="w-full text-xs border-collapse min-w-[920px]">
               <thead>
                 <tr className="bg-[#4C1D95] text-white font-bold text-center">
                   <th className="py-2 px-3 border border-violet-500/40 w-32">実行時間</th>
-                  <th className="py-2 px-3 border border-violet-500/40 w-28">曜日</th>
-                  <th className="py-2 px-3 border border-violet-500/40 w-32">ポスト間隔</th>
-                  <th className="py-2 px-3 border border-violet-500/40 w-28">有効/無効</th>
+                  <th className="py-2 px-3 border border-violet-500/40 w-24">曜日</th>
+                  <th className="py-2 px-3 border border-violet-500/40 w-28">ポスト間隔</th>
+                  <th className="py-2 px-3 border border-violet-500/40 w-32">投稿モード</th>
+                  <th className="py-2 px-3 border border-violet-500/40 w-24">有効/無効</th>
                   <th className="py-2 px-3 border border-violet-500/40">メモ（共通トーン・文字数・絵文字ルール等）</th>
                 </tr>
               </thead>
@@ -529,6 +623,16 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
                       placeholder="120~360分"
                       className="w-full bg-transparent text-center font-bold text-[#4C1D95] focus:bg-white focus:outline-none rounded py-1 px-1"
                     />
+                  </td>
+                  <td className="p-1.5 bg-[#F3E8FF] border border-violet-300 text-center">
+                    <select
+                      value={activeTheme.tweetOrderMode}
+                      onChange={(e) => handleUpdateActiveTheme({ tweetOrderMode: Number(e.target.value) })}
+                      className="w-full bg-transparent text-center font-bold text-[#4C1D95] focus:bg-white focus:outline-none rounded py-1 cursor-pointer"
+                    >
+                      <option value={1}>1: ランダム</option>
+                      <option value={0}>0: 上から順</option>
+                    </select>
                   </td>
                   <td
                     className={`p-1.5 border border-violet-300 text-center ${
@@ -658,19 +762,34 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
             })}
           </div>
 
-          {/* 10段構成 AIプロンプト設定テーブル（AIが認識しやすい順番で配列） */}
+          {/* 15段構成 AIプロンプト設定テーブル（AIへ # 番号. 項目名 形式で送信） */}
           <div className="border-t border-violet-700/60 bg-white text-slate-900">
             <div className="px-3 py-2 bg-[#4338CA] text-white flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <span className="font-bold">
-                📝 AIプロンプト構成（AIへ送信時は固定プロンプトの後に【項目名】付き・AIが認識しやすい順で自動送信）
+                📝 AIプロンプト構成（AIウィンドウへ # 番号. 項目名 形式で自動送信）
               </span>
-              <span className="text-indigo-100 font-mono text-[10px]">
-                固定プロンプト → 【キャラ設定】→【自店の強み・アピールポイント（USP）】→【ターゲット層】→【投稿テーマ（切り口）】→【プロンプト】→【具体的なCTA（行動喚起）】→【口調・文体ルール】→【お手本サンプル】→【NGルール】→【出力ルール】
-              </span>
-            </div>
-            <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-[11px] text-slate-700 leading-relaxed">
-              <span className="font-bold text-indigo-700">【先頭固定プロンプト（自動付与）】</span>
-              以下の内容を確認したうえで、設定されたキャラ・指示に沿った魅力的なXのポストのメッセージを作成してください。 / 【作成方針（自動選定）】3パターン検討し本文のみ1つ出力
+              <div className="flex flex-wrap items-center gap-2">
+                {detectedMainPromptThemes.categories.length >= 2 &&
+                  detectedMainPromptThemes.prompts.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={handleOneClickExpandFromMainPrompt}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-[11px] transition cursor-pointer shadow-sm"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      1クリックで【{detectedMainPromptThemes.sourceLabel}】から交互展開 ({detectedMainPromptThemes.categories.length}テーマ→
+                      {detectedMainPromptThemes.prompts.length}件 / 0:上から順)
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={handleOpenThemeExpander}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded bg-teal-600 hover:bg-teal-500 text-white font-bold text-[11px] transition cursor-pointer shadow-sm"
+                >
+                  <Shuffle className="w-3.5 h-3.5" />
+                  テーマ(A〜H)を交互行(40件等)に展開
+                </button>
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs border-collapse min-w-[780px]">
@@ -683,12 +802,12 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
                     return (
                       <tr key={def.key} className="border-b border-slate-200">
                         <td
-                          className="w-40 p-2.5 font-bold text-slate-900 border-r border-slate-200 align-top whitespace-nowrap"
+                          className="w-56 p-2.5 font-bold text-slate-900 border-r border-slate-200 align-top whitespace-nowrap"
                           style={{ backgroundColor: def.bgHex }}
                         >
                           {def.label}
                           <div className="text-[10px] font-mono text-slate-500 mt-0.5 font-normal">
-                            【{def.label}】
+                            # {def.label}
                           </div>
                         </td>
                         <td className="p-2 bg-white border-r border-slate-200 align-top w-[48%]">
@@ -698,7 +817,7 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
                             onChange={(e) =>
                               handleUpdateActiveTheme({ [def.key]: e.target.value } as Partial<ThemeSheet>)
                             }
-                            placeholder={`【${def.label}】の内容を入力（空欄で省略可）`}
+                            placeholder={`# ${def.label} の内容を入力（空欄で省略可）`}
                             className="w-full bg-transparent text-xs text-slate-900 leading-relaxed focus:bg-indigo-50/40 focus:outline-none rounded p-1 resize-y"
                           />
                         </td>
@@ -800,16 +919,29 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
       {/* Post Table */}
       <div className="bg-neutral-900 border border-neutral-800 rounded-xl overflow-hidden shadow-sm">
         <div className="p-3 bg-neutral-950/90 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-bold text-neutral-200 flex items-center gap-2">
-            {activeTheme.isAiPost ? (
-              <Bot className="w-4 h-4 text-violet-400" />
-            ) : (
-              <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-xs font-bold text-neutral-200 flex items-center gap-2">
+              {activeTheme.isAiPost ? (
+                <Bot className="w-4 h-4 text-violet-400" />
+              ) : (
+                <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
+              )}
+              {activeTheme.isAiPost
+                ? `AIポスト「${activeTheme.name}」のプロンプト / テーマ指示文 (${activeTheme.tweets.length} 件)`
+                : `テーマ「${activeTheme.name}」の投稿リスト (${activeTheme.tweets.length} 件)`}
+            </span>
+            {activeTheme.isAiPost && (
+              <button
+                type="button"
+                onClick={handleResetAiTimestamps}
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-violet-500/15 hover:bg-violet-500/25 text-violet-300 border border-violet-500/30 text-[11px] font-medium transition cursor-pointer"
+                title="最終生成日時を空欄に戻し、0:上から順 モードで1行目から再開します"
+              >
+                <RotateCcw className="w-3 h-3" />
+                生成日時クリア(1行目から)
+              </button>
             )}
-            {activeTheme.isAiPost
-              ? `AIポスト「${activeTheme.name}」のプロンプト / テーマ指示文 (${activeTheme.tweets.length} 件)`
-              : `テーマ「${activeTheme.name}」の投稿リスト (${activeTheme.tweets.length} 件)`}
-          </span>
+          </div>
           <div className="flex items-center gap-2 text-[11px] text-amber-300/90">
             <Info className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
             <span>
@@ -1038,6 +1170,109 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
           </div>
         </div>
       </div>
+
+      {showThemeExpander && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="bg-neutral-900 border border-teal-500/40 rounded-xl w-full max-w-3xl shadow-2xl overflow-hidden">
+            <div className="px-4 py-3 bg-teal-950/60 border-b border-teal-800/60 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-bold text-teal-200">
+                <Shuffle className="w-4 h-4 text-teal-400" />
+                テーマ一覧 (A〜H) を交互ループ行へ一括展開
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowThemeExpander(false)}
+                className="p-1 text-neutral-400 hover:text-white rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 text-xs">
+              <p className="text-neutral-300 leading-relaxed">
+                「<code className="bg-neutral-800 px-1 rounded">### A. テーマ名</code>」＋「
+                <code className="bg-neutral-800 px-1 rounded">- 箇条書き</code>」形式（またはプロンプト全文）を貼り付けると、
+                <strong className="text-teal-300">A1 → B1 → … → H1 → A2 → … → H5</strong> の交互順に展開します。
+                投稿モードを「0: 上から順」にすると最終行の次は自動で1行目へ戻ってループします。
+              </p>
+              <textarea
+                rows={10}
+                value={expanderSourceText}
+                onChange={(e) => setExpanderSourceText(e.target.value)}
+                placeholder={'## 5. 発信テーマ\n### A. 基礎知識\n- 項目1\n- 項目2\n...'}
+                className="w-full bg-neutral-950 border border-neutral-700 rounded-lg p-3 text-xs text-neutral-100 font-mono focus:border-teal-500 focus:outline-none resize-y"
+              />
+              <div className="space-y-1.5 text-neutral-300">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={expanderSetSequential}
+                    onChange={(e) => setExpanderSetSequential(e.target.checked)}
+                  />
+                  投稿モードを自動で「0: 上から順」にする（順番ループ用）
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={expanderCleanPrompt}
+                    onChange={(e) => setExpanderCleanPrompt(e.target.checked)}
+                  />
+                  上段「09. 投稿作成ルール・構成」内の「5. 発信テーマ」一覧を「指定された1テーマのみ使う」指示へ自動整理する
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={expanderReplaceRows}
+                    onChange={(e) => setExpanderReplaceRows(e.target.checked)}
+                  />
+                  現在の下段リストを置き換える（OFFで末尾に追加）
+                </label>
+              </div>
+              <div
+                className={`p-2.5 rounded-lg border text-xs ${
+                  expanderPreview.prompts.length > 0
+                    ? 'bg-emerald-950/30 border-emerald-700/50 text-emerald-300'
+                    : 'bg-neutral-950 border-neutral-800 text-neutral-400'
+                }`}
+              >
+                {expanderPreview.prompts.length > 0 ? (
+                  <div>
+                    <div className="font-bold">
+                      ✅ {expanderPreview.categories.length}カテゴリ × 交互順 = 計 {expanderPreview.prompts.length} 行を展開可能
+                    </div>
+                    <div className="text-[11px] text-emerald-200/80 mt-1 truncate">
+                      例1: {expanderPreview.prompts[0]?.replace(/\n/g, ' / ')}
+                    </div>
+                    {expanderPreview.prompts[1] && (
+                      <div className="text-[11px] text-emerald-200/80 truncate">
+                        例2: {expanderPreview.prompts[1]?.replace(/\n/g, ' / ')}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <span>展開するテーマテキストを入力してください。</span>
+                )}
+              </div>
+            </div>
+            <div className="px-4 py-3 bg-neutral-950/80 border-t border-neutral-800 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowThemeExpander(false)}
+                className="px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-xs cursor-pointer"
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                disabled={expanderPreview.prompts.length === 0}
+                onClick={handleApplyExpandedThemes}
+                className="px-4 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-40 text-white font-bold text-xs cursor-pointer"
+              >
+                {expanderPreview.prompts.length}件を交互順で反映
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

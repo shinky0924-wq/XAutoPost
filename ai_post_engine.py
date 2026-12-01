@@ -26,6 +26,8 @@ import subprocess
 import urllib.request
 import urllib.error
 import http.cookiejar
+import hashlib
+import unicodedata
 from datetime import datetime
 
 NO_LOGIN_AI_ENGINES = [
@@ -372,100 +374,811 @@ def save_ai_history_entry(clean_id: str, text: str, engine: str, app_dir: str | 
         pass
 
 
-FIXED_AI_SYSTEM_PROMPT = (
-    "以下の内容を確認したうえで、設定されたキャラ・指示に沿った魅力的なXのポストのメッセージを作成してください。\n\n"
-    "【作成方針（自動選定）】\n"
-    "設定されたキャラ・指示に沿った切り口を内部で3パターン（共感・補足・視点の共有など）検討し、対象の投稿に最も自然で噛み合っている1つだけを選んでください。\n"
-    " ※検討過程や他案・比較・番号（1. 2. 3. 等）は一切書かず、選んだ1つのポストの本文のみを出力してください。"
-)
+FIXED_AI_SYSTEM_PROMPT = ""
+
+
+DEFAULT_SAMPLE_ROW_PROMPTS = {
+    "読者の共感を呼ぶ自然なxポストを1件作成してください。",
+    "読者の共感を呼ぶ自然なxポストを1件作成してください",
+}
+
+
+def is_default_row_prompt(text: str) -> bool:
+    s = unicodedata.normalize("NFKC", str(text or "")).strip().lower()
+    return s in DEFAULT_SAMPLE_ROW_PROMPTS
+
+
+def is_explicit_theme_row(text: str) -> bool:
+    s = str(text or "")
+    return ("【今回の発信テーマ】" in s) or ("【今回の切り口・トピック】" in s)
+
+
+def _fallback_extract_theme_entries(text: str) -> list[dict]:
+    """update_themes_excel が使えない環境向けの簡易テーマ抽出フォールバック"""
+    src = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not src:
+        return []
+    lines = src.split("\n")
+    cats: list[dict] = []
+    cur: dict | None = None
+    h_alpha = re.compile(r"^(?:#{2,4}\s*)?([A-Za-z][\.．:：\)\]、]\s*\S.+)$")
+    h_alpha_jp = re.compile(r"^([A-Z])\s+([^\x00-\x7F].*)$")
+    h_brk = re.compile(r"^(?:【([^】]+)】|\[([^\]]+)\])$")
+    h_sym = re.compile(r"^[■□◆◇▼●◎★☆①-⑳]\s*(.+)$")
+    bul = re.compile(r"^\s*(?:[-*・•▪▫◦]|(\d+)[\.．\)])\s*(.+)$")
+    for ln in lines:
+        raw = ln.strip()
+        if not raw:
+            continue
+        st = unicodedata.normalize("NFKC", raw)
+        ma = h_alpha.match(st)
+        maj = h_alpha_jp.match(st)
+        mb = h_brk.match(st)
+        ms = h_sym.match(st)
+        mbu = bul.match(unicodedata.normalize("NFKC", ln))
+        if ma and not mbu:
+            raw_h = re.sub(r"^#{2,4}\s*", "", ma.group(1)).strip()
+            letter = raw_h[0].upper() if raw_h else chr(ord("A") + (len(cats) % 26))
+            t = re.sub(r"^[A-Za-z][\.．:：\)\]、]\s*", "", raw_h).strip()
+            cur = {"title": t, "slot_letter": letter, "items": []}
+            cats.append(cur)
+        elif maj and not mbu:
+            cur = {"title": maj.group(2).strip(), "slot_letter": maj.group(1).upper(), "items": []}
+            cats.append(cur)
+        elif mb and not mbu:
+            inner = (mb.group(1) or mb.group(2) or "").strip()
+            if inner not in ("今回の発信テーマ", "今回の切り口・トピック"):
+                cur = {"title": inner, "slot_letter": chr(ord("A") + (len(cats) % 26)), "items": []}
+                cats.append(cur)
+        elif ms and not mbu:
+            cur = {"title": ms.group(1).strip(), "slot_letter": chr(ord("A") + (len(cats) % 26)), "items": []}
+            cats.append(cur)
+        elif mbu and cur is not None:
+            v = mbu.group(2).strip()
+            if v:
+                cur["items"].append(v)
+        elif cur is not None and not st.startswith("#"):
+            cur["items"].append(raw)
+    if cats:
+        max_len = max((len(c["items"]) for c in cats), default=0)
+        if max_len == 0:
+            if len(cats) >= 2:
+                return [{"slot": c["slot_letter"], "category": c["title"], "topic": "", "text": f"【今回の発信テーマ】\n{c['title']}"} for c in cats]
+            return []
+        out = []
+        for r in range(max_len):
+            for c in cats:
+                if r < len(c["items"]):
+                    topic_t = c["items"][r]
+                    out.append({
+                        "slot": f"{c['slot_letter']}{r + 1}",
+                        "category": c["title"],
+                        "topic": topic_t,
+                        "text": f"【今回の発信テーマ】{c['title']}\n【今回の切り口・トピック】{topic_t}",
+                    })
+        return out if len(out) >= 2 else []
+    bullets = []
+    for ln in lines:
+        mbu = bul.match(unicodedata.normalize("NFKC", ln))
+        if mbu and mbu.group(2).strip():
+            bullets.append(mbu.group(2).strip())
+    if len(bullets) >= 2:
+        return [{"slot": f"#{i + 1}", "category": b, "topic": "", "text": f"【今回の発信テーマ】\n{b}"} for i, b in enumerate(bullets)]
+    return []
+
+
+def _fallback_extract_theme_candidates(text: str) -> list[str]:
+    return [e["text"] for e in _fallback_extract_theme_entries(text)]
+
+
+def extract_theme_entries(raw_text: str) -> list[dict]:
+    """
+    テーマ欄・条件欄に複数テーマ一覧が記述されている場合、
+    [{"slot": "A1", "category": "...", "topic": "...", "text": "..."}, ...] を返す。
+    """
+    src = str(raw_text or "").strip()
+    if not src:
+        return []
+    try:
+        import update_themes_excel as _ute
+        if hasattr(_ute, "parse_interleaved_themes_with_slots"):
+            _, entries = _ute.parse_interleaved_themes_with_slots(src)
+            return entries if len(entries) >= 2 else []
+        _, items = _ute.parse_interleaved_themes_text(src)
+        if len(items) >= 2:
+            return [{"slot": f"#{i + 1}", "category": "", "topic": "", "text": it} for i, it in enumerate(items)]
+        return []
+    except Exception:
+        entries = _fallback_extract_theme_entries(src)
+        return entries if len(entries) >= 2 else []
+
+
+def extract_theme_candidates(raw_text: str) -> list[str]:
+    """
+    テーマ欄・条件欄に複数テーマ一覧（A.〜F. / A.単体 / ### A. / 【】 / ■ / 1. カテゴリ / 箇条書き 等）が
+    記述されている場合、交互順（または並び順）で展開された1件ごとの文字列リストを返す。
+    単一テーマ文（1〜2行の通常文章など）の場合は [] を返す。
+    """
+    return [e["text"] for e in extract_theme_entries(raw_text)]
+
+
+def get_theme_slot_label(raw_text: str, zero_based_index: int) -> str:
+    entries = extract_theme_entries(raw_text)
+    if 0 <= zero_based_index < len(entries):
+        return str(entries[zero_based_index].get("slot") or "")
+    return ""
+
+
+def _looks_like_multi_theme_list(text: str) -> bool:
+    return bool(extract_theme_candidates(text))
+
+
+def _load_theme_state(app_dir: str | None = None) -> dict:
+    p = os.path.join(app_dir or get_app_dir(), "ai_theme_state.json")
+    if not os.path.exists(p):
+        return {}
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_theme_state(state: dict, app_dir: str | None = None) -> None:
+    p = os.path.join(app_dir or get_app_dir(), "ai_theme_state.json")
+    try:
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def format_theme_item_summary(item_text: str) -> str:
+    raw = str(item_text or "").strip()
+    if not raw:
+        return ""
+    m_t = re.search(r"【今回の発信テーマ】\s*(.+)", raw)
+    m_k = re.search(r"【今回の切り口・トピック】\s*(.+)", raw)
+    if m_t and m_k:
+        return f"{m_k.group(1).strip()}（{m_t.group(1).strip()}）"
+    if m_k:
+        return m_k.group(1).strip()
+    if m_t:
+        return m_t.group(1).strip()
+    return " ／ ".join(ln.strip() for ln in raw.splitlines() if ln.strip())[:70]
+
+
+def get_next_ai_theme_from_box(
+    raw_theme_text: str,
+    state_key: str = "default",
+    app_dir: str | None = None,
+    advance: bool = False,
+) -> tuple[str, int, int, str]:
+    """
+    テーマ入力欄の複数テーマ一覧から今回使う1件を順番（交互順）に返す。
+    戻り値: (selected_item, current_1based_index, total_count, next_item)
+    """
+    items = extract_theme_candidates(raw_theme_text)
+    if not items:
+        return "", 0, 0, ""
+    total = len(items)
+    sig = hashlib.sha256("\n".join(items).encode("utf-8")).hexdigest()
+    state = _load_theme_state(app_dir)
+    entry = state.get(state_key) if isinstance(state.get(state_key), dict) else {}
+    if entry.get("sig") == sig:
+        try:
+            idx = int(entry.get("idx", 0)) % total
+        except Exception:
+            idx = 0
+    else:
+        idx = 0
+
+    selected = items[idx]
+    nxt_idx = (idx + 1) % total
+    next_item = items[nxt_idx]
+
+    if advance:
+        state[state_key] = {
+            "idx": nxt_idx,
+            "sig": sig,
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        _save_theme_state(state, app_dir)
+
+    return selected, idx + 1, total, next_item
+
+
+def advance_ai_theme_from_box(
+    raw_theme_text: str,
+    state_key: str = "default",
+    app_dir: str | None = None,
+) -> str:
+    """投稿成功後などにテーマ欄ローテーションの順番を1つ次へ進める。"""
+    selected, _, _, _ = get_next_ai_theme_from_box(
+        raw_theme_text, state_key=state_key, app_dir=app_dir, advance=True
+    )
+    return selected
+
+
+def parse_ai_hashtags(raw_hashtags: str) -> list[str]:
+    """
+    登録されたハッシュタグ設定（例: "#〇〇,#○○" / "〇〇,○○" / "＃〇〇、＃○○"）を解析し、
+    常に半角 '#' 付きの重複なしリストとして順番通りに返す。
+    """
+    s = str(raw_hashtags or "").strip()
+    if not s:
+        return []
+    tokens = re.split(r"[,，、\r\n]+|\s+(?=[#＃])", s)
+    tags: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        t = tok.strip()
+        if not t:
+            continue
+        core = re.sub(r"^[#＃\s]+", "", t).strip()
+        core = re.sub(r"\s+", "", core)
+        if not core:
+            continue
+        tag = f"#{core}"
+        if tag not in seen:
+            seen.add(tag)
+            tags.append(tag)
+    return tags
+
+
+def _load_hashtag_state(app_dir: str | None = None) -> dict:
+    p = os.path.join(app_dir or get_app_dir(), "ai_hashtag_state.json")
+    if not os.path.exists(p):
+        return {}
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_hashtag_state(state: dict, app_dir: str | None = None) -> None:
+    p = os.path.join(app_dir or get_app_dir(), "ai_hashtag_state.json")
+    try:
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def get_next_ai_hashtag(
+    raw_hashtags: str,
+    state_key: str = "default",
+    app_dir: str | None = None,
+    advance: bool = False,
+) -> tuple[str, int, int, str]:
+    """
+    登録ハッシュタグ一覧から今回使う半角 '#キーワード' を順番に返す。
+    戻り値: (selected_tag, current_1based_index, total_count, next_tag)
+    """
+    tags = parse_ai_hashtags(raw_hashtags)
+    if not tags:
+        return "", 0, 0, ""
+    total = len(tags)
+    sig = "|".join(tags)
+    state = _load_hashtag_state(app_dir)
+    entry = state.get(state_key) if isinstance(state.get(state_key), dict) else {}
+    if entry.get("sig") == sig:
+        try:
+            idx = int(entry.get("idx", 0)) % total
+        except Exception:
+            idx = 0
+    else:
+        idx = 0
+
+    selected = tags[idx]
+    nxt_idx = (idx + 1) % total
+    next_tag = tags[nxt_idx]
+
+    if advance:
+        state[state_key] = {
+            "idx": nxt_idx,
+            "sig": sig,
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        _save_hashtag_state(state, app_dir)
+
+    return selected, idx + 1, total, next_tag
+
+
+def advance_ai_hashtag(
+    raw_hashtags: str,
+    state_key: str = "default",
+    app_dir: str | None = None,
+) -> str:
+    """投稿成功後などにハッシュタグの順番を1つ次へ進める。"""
+    selected, _, _, _ = get_next_ai_hashtag(
+        raw_hashtags, state_key=state_key, app_dir=app_dir, advance=True
+    )
+    return selected
+
+
+def apply_hashtag_to_post(text: str, hashtag: str) -> str:
+    """
+    AIが生成した投稿文に、指定の半角 '#登録キーワード' を重複なく確実に付与する。
+    ・本文内に全角 '＃キーワード' が含まれていれば半角 '#キーワード' に統一する
+    ・まだ本文に含まれていなければ末尾に改行して '#キーワード' を付与する
+    """
+    body = str(text or "").strip()
+    tag = str(hashtag or "").strip()
+    if not body or not tag:
+        return body
+    core = re.sub(r"^[#＃\s]+", "", tag).strip()
+    core = re.sub(r"\s+", "", core)
+    if not core:
+        return body
+    half_tag = f"#{core}"
+
+    pat = re.compile(
+        r"(^|[\s\u3000])([#＃]" + re.escape(core) + r")(?=$|[\s\u3000、。,.!?！？])"
+    )
+    if pat.search(body):
+        return pat.sub(lambda m: f"{m.group(1)}{half_tag}", body).strip()
+
+    return f"{body.rstrip()}\n{half_tag}"
 
 
 def build_tweet_generation_prompts(
     prompt_instruction: str = "",
     ai_settings: dict | None = None,
     memo: str = "",
+    selected_hashtag: str = "",
+    selected_theme_item: str = "",
 ) -> tuple[str, str]:
     """
-    固定プロンプトをシステムプロンプトとし、AIが認識しやすい順番で
-    【キャラ設定】→【自店の強み・アピールポイント（USP）】→【ターゲット層】→【投稿テーマ（切り口）】→
-    【プロンプト】→【具体的なCTA（行動喚起）】→【口調・文体ルール】→【お手本サンプル】→【NGルール】→【出力ルール】
-    を組み立てて返す。不要な自動付加文（日時・アカウント名・直近履歴等）は含めない。
+    Excel構成「導入文」〜「出力ルール」の14項目を上から順番通りに「# 項目名」形式で組み立てて返す。
+    ・空欄の項目（導入文を含む）はAIへ送信しない。
+    ・【投稿テーマ（切り口）】や【今回のポスト条件・依頼内容】に複数テーマ一覧が入っている場合や
+      行展開テーマが選ばれた場合は、一覧全体や未編集のサンプル例文ではなく
+      「その順番で選ばれた1件のテーマ・切り口」だけを # 投稿テーマ（切り口） / # 今回のポスト条件・依頼内容 として送信する。
     """
     st = ai_settings or {}
 
     base_prompt = str(st.get("ai_main_prompt") or "").strip()
+    raw_post_theme = str(st.get("ai_post_theme") or "").strip()
+    raw_post_conditions = str(st.get("ai_post_conditions") or "").strip()
     row_prompt = str(prompt_instruction or "").strip()
-    if base_prompt and row_prompt and row_prompt != base_prompt:
-        combined_prompt = f"{base_prompt}\n\n{row_prompt}"
+
+    old_placeholder = "毎回あわせて指定される【今回の発信テーマ】および【今回の切り口・トピック】1つのみに沿って投稿を1件作成してください。"
+    old_placeholder_2 = "今回 # 07 / # 08 で指定された1つのテーマおよび切り口のみに沿って投稿を1件作成してください。"
+    old_placeholder_3 = "今回 # 06 / # 09 で指定された1つのテーマおよび条件のみに沿って投稿を1件作成してください。"
+    new_placeholder = "今回 # 投稿テーマ（切り口） / # 今回のポスト条件・依頼内容 で指定された1つのテーマおよび条件のみに沿って投稿を1件作成してください。"
+
+    is_theme_row = is_explicit_theme_row(row_prompt)
+    row_is_default = is_default_row_prompt(row_prompt)
+    theme_candidates = extract_theme_candidates(raw_post_theme)
+    cond_candidates = extract_theme_candidates(raw_post_conditions)
+    has_multi_theme_box = len(theme_candidates) >= 2
+    has_multi_cond_box = len(cond_candidates) >= 2
+
+    def _split_theme_and_topic(txt: str) -> tuple[str, str]:
+        tag_t = "【今回の発信テーマ】"
+        tag_k = "【今回の切り口・トピック】"
+        idx_t = txt.find(tag_t)
+        idx_k = txt.find(tag_k)
+        if idx_t >= 0 and idx_k >= 0:
+            if idx_t < idx_k:
+                return txt[idx_t + len(tag_t):idx_k].strip(), txt[idx_k + len(tag_k):].strip()
+            return txt[idx_t + len(tag_t):].strip(), txt[idx_k + len(tag_k):idx_t].strip()
+        if idx_t >= 0:
+            return txt[idx_t + len(tag_t):].strip(), ""
+        if idx_k >= 0:
+            return "", txt[idx_k + len(tag_k):].strip()
+        return txt.strip(), ""
+
+    def _replace_known_placeholders(src: str, repl: str) -> str:
+        for ph in (old_placeholder, old_placeholder_2, old_placeholder_3, new_placeholder):
+            if ph in src:
+                return src.replace(ph, repl, 1)
+        return src
+
+    def _merge_main_and_custom_row(base: str, row: str, is_def: bool) -> str:
+        if not base:
+            return row
+        replaced_base = _replace_known_placeholders(base, new_placeholder)
+        if not row or is_def or row == base:
+            return replaced_base
+        ph_replaced = _replace_known_placeholders(base, row)
+        if ph_replaced != base:
+            return ph_replaced
+        return f"{replaced_base}\n\n{row}"
+
+    post_conditions_for_ai = "" if has_multi_cond_box else raw_post_conditions
+
+    if is_theme_row:
+        sel_cat, sel_topic = _split_theme_and_topic(row_prompt)
+        if sel_topic and sel_cat:
+            post_theme_for_ai = f"{sel_topic}（テーマ分類: {sel_cat}）"
+        else:
+            post_theme_for_ai = sel_topic or sel_cat or row_prompt
+        combined_prompt = _replace_known_placeholders(base_prompt, new_placeholder) if base_prompt else ""
+    elif has_multi_theme_box:
+        picked = str(selected_theme_item or "").strip() or theme_candidates[0]
+        sel_cat, sel_topic = _split_theme_and_topic(picked)
+        if sel_topic and sel_cat:
+            post_theme_for_ai = f"{sel_topic}（テーマ分類: {sel_cat}）"
+        else:
+            post_theme_for_ai = sel_topic or sel_cat or picked
+        combined_prompt = _merge_main_and_custom_row(base_prompt, row_prompt, row_is_default)
+    elif has_multi_cond_box:
+        post_theme_for_ai = raw_post_theme
+        picked = str(selected_theme_item or "").strip() or cond_candidates[0]
+        sel_cat, sel_topic = _split_theme_and_topic(picked)
+        if sel_cat and sel_topic:
+            post_conditions_for_ai = f"{sel_cat}\n{sel_topic}"
+        else:
+            post_conditions_for_ai = sel_cat or sel_topic or picked
+        combined_prompt = _merge_main_and_custom_row(base_prompt, row_prompt, row_is_default)
     else:
-        combined_prompt = row_prompt or base_prompt or str(st.get("memo") or memo or "").strip()
+        post_theme_for_ai = raw_post_theme
+        if base_prompt and row_prompt and not row_is_default and row_prompt != base_prompt:
+            replaced = _replace_known_placeholders(base_prompt, row_prompt)
+            if replaced != base_prompt:
+                combined_prompt = replaced
+            else:
+                combined_prompt = f"{base_prompt}\n\n{row_prompt}"
+        else:
+            combined_prompt = base_prompt or row_prompt
+
+    # 互換: もし旧設定辞書が直接渡された場合も漏れなく反映
+    intro_val = str(st.get("ai_intro") or "").strip()
+    role_val = str(st.get("ai_role") or st.get("ai_role_purpose") or "").strip()
+    knowledge_val = str(st.get("ai_knowledge") or "").strip()
+    legacy_usp = str(st.get("ai_usp") or "").strip()
+    if legacy_usp and legacy_usp not in knowledge_val:
+        knowledge_val = f"{knowledge_val}\n\n{legacy_usp}".strip() if knowledge_val else legacy_usp
+    legacy_angle = str(st.get("ai_post_angle") or "").strip()
+    if legacy_angle and legacy_angle not in post_conditions_for_ai:
+        post_conditions_for_ai = f"{post_conditions_for_ai}\n{legacy_angle}".strip() if post_conditions_for_ai else legacy_angle
+    ng_val = str(st.get("ai_ng_rules") or "").strip()
+    legacy_acc = str(st.get("ai_accuracy_rules") or "").strip()
+    if legacy_acc and legacy_acc not in ng_val:
+        ng_val = f"{ng_val}\n\n{legacy_acc}".strip() if ng_val else legacy_acc
+
+    output_rules_val = str(st.get("ai_output_rules") or "").strip()
+    main_prompt_val = combined_prompt.strip()
+    tag_clean = ""
+    if selected_hashtag:
+        parsed_sel = parse_ai_hashtags(selected_hashtag)
+        tag_clean = parsed_sel[0] if parsed_sel else ""
+    if tag_clean:
+        budget_note = (
+            f"※投稿時に末尾へ半角「{tag_clean}」を自動付与するため、"
+            f"その文字数も含めて140文字以内に収まるよう本文を作成してください（本文内への「{tag_clean}」の重複記載は不要です）。"
+        )
+        if output_rules_val:
+            output_rules_val = f"{output_rules_val}\n{budget_note}"
+        elif main_prompt_val:
+            main_prompt_val = f"{main_prompt_val}\n{budget_note}"
 
     ordered_fields = [
+        ("導入文", intro_val),
+        ("あなたの役割", role_val),
         ("キャラ設定", str(st.get("ai_persona") or "").strip()),
-        ("自店の強み・アピールポイント（USP）", str(st.get("ai_usp") or "").strip()),
         ("ターゲット層", str(st.get("ai_target_audience") or "").strip()),
-        ("投稿テーマ（切り口）", str(st.get("ai_post_theme") or "").strip()),
-        ("プロンプト", combined_prompt),
+        ("ポストの目的", str(st.get("ai_post_purpose") or "").strip()),
+        ("アカウント知識DB", knowledge_val),
+        ("投稿テーマ（切り口）", post_theme_for_ai.strip()),
         ("具体的なCTA（行動喚起）", str(st.get("ai_post_goal") or "").strip()),
         ("口調・文体ルール", str(st.get("ai_tone_rules") or "").strip()),
-        ("お手本サンプル", str(st.get("ai_examples") or "").strip()),
-        ("NGルール", str(st.get("ai_ng_rules") or "").strip()),
-        ("出力ルール", str(st.get("ai_output_rules") or "").strip()),
+        ("今回のポスト条件・依頼内容", post_conditions_for_ai.strip()),
+        ("ポスト作成指示", main_prompt_val),
+        ("作成方針（自動選定）", str(st.get("ai_creation_policy") or "").strip()),
+        ("NGルール", ng_val),
+        ("出力ルール", output_rules_val),
     ]
 
-    user_blocks = [f"【{label}】\n{val}" for label, val in ordered_fields if val]
+    def _strip_redundant_heading(lbl: str, text: str) -> str:
+        s = str(text or "").strip()
+        if not s:
+            return ""
+        lines = s.splitlines()
+        first_norm = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", lines[0]).strip().lstrip("#").strip())
+        lbl_norm = unicodedata.normalize("NFKC", lbl).strip()
+        lbl_no_dot = re.sub(r"^(\d+)[\.．\s]+", r"\1 ", lbl_norm).strip()
+        lbl_no_num = re.sub(r"^\d+[\.．\s]+", "", lbl_norm).strip()
+        first_no_num = re.sub(r"^\d+[\.．\s]+", "", first_norm).strip()
+        if first_norm in (lbl_norm, lbl_no_dot, lbl_no_num) or first_no_num == lbl_no_num:
+            return "\n".join(lines[1:]).strip()
+        return s
+
+    user_blocks = []
+    for label, val in ordered_fields:
+        cleaned_val = _strip_redundant_heading(label, val)
+        if cleaned_val:
+            user_blocks.append(f"# {label}\n{cleaned_val}")
     if not user_blocks:
-        user_blocks = ["【プロンプト】\n魅力的なXのポストの本文を1件作成してください。"]
+        fallback_only = str(st.get("memo") or memo or "").strip() or "自然なXのポストの本文を1件作成してください。"
+        user_blocks = [f"# ポスト作成指示\n{fallback_only}"]
 
     return FIXED_AI_SYSTEM_PROMPT, "\n\n".join(user_blocks)
+
+
+def _strip_matching_outer_quotes(txt: str) -> str:
+    """全体が1組の括弧・引用符（「」『』""''）で囲まれている場合のみ外側を除去する"""
+    pairs = [("「", "」"), ("『", "』"), ('"', '"'), ("'", "'"), ("“", "”")]
+    s = txt.strip()
+    for _ in range(2):
+        changed = False
+        for op, cl in pairs:
+            if len(s) >= 2 and s.startswith(op) and s.endswith(cl):
+                if op == cl:
+                    inner = s[1:-1].strip()
+                    if inner and op not in inner:
+                        s = inner
+                        changed = True
+                        break
+                else:
+                    depth = 0
+                    matched_at_end = True
+                    for idx, ch in enumerate(s):
+                        if ch == op:
+                            depth += 1
+                        elif ch == cl:
+                            depth -= 1
+                            if depth == 0 and idx < len(s) - 1:
+                                matched_at_end = False
+                                break
+                    if matched_at_end and depth == 0:
+                        inner = s[1:-1].strip()
+                        if inner:
+                            s = inner
+                            changed = True
+                            break
+        if not changed:
+            break
+    return s
+
+
+class AIRefusalError(RuntimeError):
+    """AIが安全性・コンテンツポリシー等を理由に生成を拒否した場合の例外"""
+
+
+def is_ai_refusal_response(text: str) -> bool:
+    """AIが安全性・コンテンツポリシー等を理由に生成を拒否する定型文を返したか判定する"""
+    s = re.sub(r"\s+", " ", str(text or "").strip())
+    if not s:
+        return False
+    low = s.lower()
+
+    jp_refusal_patterns = [
+        r"(?:投稿文|ポスト|ツイート|文章|テキスト|コンテンツ|内容|メッセージ|ご依頼|リクエスト|ご要望|その(?:ような|種の)|この(?:ような|種の)|これ|それ).{0,35}(?:作成|生成|お手伝い|提供|対応|出力|提案|記述|書くこと|お応え|お答え|応え).{0,15}(?:できません|いたしかねます|お受けできません|できませんでした|控えさせていただ|ご遠慮)",
+        r"(?:申し訳|すみません|恐れ入り|誠に|あいにく|残念(?:ながら)?).{0,45}(?:作成|生成|お手伝い|提供|対応|出力|お答え|お応え|応え|お受け).{0,15}(?:できません|いたしかねます)",
+        r"(?:性的|成人向け|アダルト|違法|危険|有害|暴力|規約|ポリシー|ガイドライン|安全面|コンプライアンス|モラル|法律|法令|倫理).{0,35}(?:ため|理由|観点から|により|に反|に抵触|できません|お答えできません|お応えできません|作成できません|お手伝いできません|お断り)",
+        r"(?:投稿文|ポスト|ツイート|文章|ご依頼|ご要望|リクエスト)は(?:作成|生成|お受け|対応)(?:でき|いたしかね)ます",
+        r"(?:お手伝い|対応|作成|生成|お答え|お応え)(?:することが|は)?できません[。！!]?(?:\s|$)",
+        r"(?:ガイドライン|利用規約|ポリシー)に(?:反する|違反する|抵触する)",
+    ]
+    for pat in jp_refusal_patterns:
+        if re.search(pat, s):
+            return True
+
+    en_refusal_patterns = [
+        r"^(?:i'?m\s+sorry|sorry|i\s+apologize|unfortunately)[,.\s]+.*?(?:cannot|can't|unable|not\s+able|won't|will\s+not|refuse)",
+        r"\bi\s+(?:cannot|can't|won't|will\s+not|am\s+unable\s+to|am\s+not\s+able\s+to)\s+(?:create|generate|write|produce|help|assist|fulfill|provide|draft)\b",
+        r"\b(?:against|violates?)\s+(?:my|our|the)?\s*(?:safety|content|usage|ethical)?\s*(?:policy|policies|guidelines|rules|principles)\b",
+        r"\bas\s+an\s+ai(?:\s+language\s+model)?[,.\s]+i\s+(?:cannot|can't|am\s+unable)\b",
+    ]
+    for pat in en_refusal_patterns:
+        if re.search(pat, low):
+            return True
+
+    return False
+
+
+def _strip_inline_speaker_and_model_prefix(text: str) -> str:
+    """行頭で改行なしに連結された発言者ラベル・モデル名・下書きカードヘッダー（例: 'Duck.aiの発言GPT-6 Luna...', '下書きコピー...'）を除去する"""
+    s = str(text or "").lstrip()
+    speaker_re = re.compile(
+        r"^(?:Duck\.ai|ChatGPT|Gemini|Claude|Grok|Perplexity|Copilot|DeepSeek|Qwen|Mistral|Mixtral|Venice|TalkAI|DeepAI|Llama|AI|Assistant|Bot|アシスタント)(?:の発言[:：]?|\s+said[:：]?)\s*",
+        flags=re.IGNORECASE,
+    )
+    model_re = re.compile(
+        r"^(?:"
+        r"GPT-[0-9a-zA-Z._-]+(?:\s+(?:Luna|mini|nano|pro|turbo|omni|flash|preview|[0-9a-zA-Z._-]+))?"
+        r"|Claude\s+[0-9]+(?:\.[0-9]+)?(?:\s+(?:Haiku|Sonnet|Opus|latest))*"
+        r"|Llama\s+[0-9.]+(?:\s+[0-9]+[Bb])?(?:\s+Instruct)?"
+        r"|Gemini\s+[0-9.]+(?:\s+(?:Flash|Pro|Ultra|Thinking))*"
+        r"|o[134](?:-mini|-pro)?"
+        r")(?![はがをにでとのもって、,])\s*",
+        flags=re.IGNORECASE,
+    )
+    card_header_re = re.compile(
+        r"^(?:"
+        r"(?:下書き|ドラフト|draft|plaintext|plain\s*text|text|markdown|md|投稿文?|ポスト文?)\s*(?:コードをコピー|コピー|copy\s*code|copy)"
+        r"|(?:コードをコピー|copy\s*code)"
+        r"|下書き[:：\n]"
+        r")\s*",
+        flags=re.IGNORECASE,
+    )
+    thinking_header_re = re.compile(
+        r"^(?:"
+        r"\d+(?:\.\d+)?\s*(?:秒|s|ms|分|m)\s*(?:かかりました|考えました|思考しました|推論しました)(?:\s*[·・•|/]\s*\d+\s*(?:ステップ|steps?|件))?(?:\s*[>›»])?"
+        r"|(?:thought|reasoned|worked|thinking)\s+for\s+\d+(?:\.\d+)?\s*(?:s|sec(?:onds?)?|m|min(?:utes?)?)(?:\s*[·・•|/]\s*\d+\s*steps?)?(?:\s*[>›»])?"
+        r"|\d+(?:\.\d+)?s\s*[·・•|/]\s*\d+\s*steps?(?:\s*[>›»])?"
+        r")\s*",
+        flags=re.IGNORECASE,
+    )
+    for _ in range(5):
+        prev = s
+        s = speaker_re.sub("", s, count=1).lstrip()
+        s = model_re.sub("", s, count=1).lstrip()
+        s = card_header_re.sub("", s, count=1).lstrip()
+        s = thinking_header_re.sub("", s, count=1).lstrip()
+        if s == prev:
+            break
+    return s
+
+
+_CITATION_DOMAIN_BADGE_RE = re.compile(
+    r"[（(]\s*(?:[a-zA-Z0-9-]+\.)+(?:com|jp|net|org|co\.jp|ne\.jp|or\.jp|go\.jp|ac\.jp|lg\.jp|io|ai|me|tv|news|info|biz|dev|app|site|xyz|online|edu|gov)(?:\s*\+\d+)?\s*[)）]",
+    flags=re.IGNORECASE,
+)
+_BARE_URL_RE = re.compile(
+    r"(?:https?://|www\.)[^\s\u3000<>\"'」』)）\]。、！？]+",
+    flags=re.IGNORECASE,
+)
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]]*)\]\(\s*(?:https?://|www\.)[^)\s]+\s*\)", flags=re.IGNORECASE)
+_SOURCE_TAIL_HEADER_RE = re.compile(
+    r"^(?:【?(?:出典|参考(?:文献|リンク|URL|サイト|元|情報)?|参照(?:元|リンク|URL)?|引用元|ソース|情報源|Sources?|References?|Citations?|Links?)】?)\s*[:：]?\s*$",
+    flags=re.IGNORECASE,
+)
+_INLINE_SOURCE_PREFIX_RE = re.compile(
+    r"^(?:出典|参考(?:文献|リンク|URL|サイト|元)?|参照(?:元|リンク|URL)?|引用元|ソース|Sources?|References?)[:：]\s*(?:https?://|www\.|\[).*$",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_urls_and_citations(text: str) -> str:
+    """AI検索結果等に含まれるURL・Markdownリンク・出典表記・参照バッジをポスト本文から除去する"""
+    s = str(text or "")
+    if not s:
+        return ""
+
+    def _replace_md_link(m: re.Match) -> str:
+        anchor = (m.group(1) or "").strip()
+        low_a = anchor.lower()
+        # 引用番号・URL自体・ドメイン名・「出典/リンク」ラベルだけのリンクはアンカーごと除去
+        if (
+            not anchor
+            or re.fullmatch(r"[\^#\[\]\d\s,.-]+", anchor)
+            or _BARE_URL_RE.search(anchor)
+            or re.fullmatch(
+                r"(?:[a-z0-9-]+\.)+(?:com|jp|net|org|co\.jp|ne\.jp|or\.jp|go\.jp|ac\.jp|lg\.jp|io|ai|me|tv|news|info|biz|dev|app|site|xyz|online)(?:\s*\+\d+)?",
+                low_a,
+            )
+            or low_a in ("source", "link", "url", "出典", "参考", "参照", "ソース", "リンク", "詳細", "こちら")
+        ):
+            return ""
+        return anchor
+
+    # 1. Markdownリンク [label](https://...) の URL 除去
+    s = _MARKDOWN_LINK_RE.sub(_replace_md_link, s)
+
+    # 2. 検索AIが付与する末尾の「出典:」「Sources:」セクション全体を切り落とす
+    raw_lines = s.splitlines()
+    for idx in range(1, len(raw_lines)):
+        st_ln = raw_lines[idx].strip()
+        if _SOURCE_TAIL_HEADER_RE.match(st_ln):
+            head_txt = "\n".join(raw_lines[:idx]).strip()
+            if head_txt:
+                raw_lines = raw_lines[:idx]
+                break
+
+    cleaned_lines: list[str] = []
+    for ln in raw_lines:
+        cur = ln
+        if _INLINE_SOURCE_PREFIX_RE.match(cur.strip()):
+            continue
+        had_leading_url = bool(re.match(r"^\s*(?:https?://|www\.|\[[^\]]*\]\((?:https?://|www\.))", ln, flags=re.IGNORECASE))
+        had_url_at_end = bool(re.search(r"[:：]\s*(?:https?://|www\.)[^\s\u3000]+$", cur.strip(), flags=re.IGNORECASE))
+        # ドメイン引用バッジ (example.com) や裸URLを除去
+        cur = _CITATION_DOMAIN_BADGE_RE.sub("", cur)
+        cur = _BARE_URL_RE.sub("", cur)
+        # URL除去によって末尾に孤立した英字句読点・空括弧・末尾コロンを掃除
+        cur = re.sub(r"(?:[（(]\s*[)）]|【\s*】|\[\s*\]|<\s*>)", "", cur)
+        if had_url_at_end:
+            cur = re.sub(r"[:：]\s*$", "", cur)
+        if had_leading_url:
+            cur = cur.lstrip()
+        cur = re.sub(r"[ \t]{2,}", " ", cur)
+        cur = re.sub(r"[ \t]+([。、！？])", r"\1", cur).rstrip()
+        st_after = cur.strip()
+        # 除去後に番号や中黒や空記号だけが残った行は捨てる（元々空行だった場合のみ改行として維持）
+        if ln.strip() and (
+            not st_after
+            or re.fullmatch(r"(?:[-*・•▪▫◦_=|/:：、。.,]+|\[\d+\]|\d+[\.．\)])", st_after)
+        ):
+            continue
+        cleaned_lines.append(cur)
+
+    # 先頭・末尾の空行および3連続以上の空行を整理
+    out = "\n".join(cleaned_lines)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
 
 
 def clean_generated_post(raw_text: str) -> str:
     txt = str(raw_text or "").strip()
     if not txt:
         return ""
-    txt = re.sub(r'^```[a-zA-Z]*\s*', '', txt)
+    txt = _strip_inline_speaker_and_model_prefix(txt)
+    # マークダウンコードブロック除去（先頭・末尾、および前置き後にコードブロックだけがある場合）
+    fence_m = re.search(r"```[a-zA-Z0-9_-]*\s*\n([\s\S]+?)\n\s*```", txt)
+    if fence_m:
+        fenced_body = fence_m.group(1).strip()
+        if fenced_body and len(fenced_body) >= 12:
+            outside = (txt[:fence_m.start()] + txt[fence_m.end():]).strip()
+            if not outside or len(outside) <= 120:
+                txt = fenced_body
+    txt = re.sub(r'^```[a-zA-Z0-9_-]*\s*', '', txt)
     txt = re.sub(r'\s*```$', '', txt).strip()
 
     prefixes = [
         r'^(?:以下[がは].{0,25}[：:]\s*)',
         r'^(?:X(?:投稿|ポスト)?案?[：:]\s*)',
         r'^(?:ツイート案?[：:]\s*)',
-        r'^(?:投稿文[：:]\s*)',
+        r'^(?:投稿文?|ポスト文?|本文)[：:]\s*',
+        r'^(?:案\s*[1１]?|パターン\s*[1１]?)[：:]\s*',
         r'^(?:Here\s+is\s+.*?:\s*)',
     ]
     for pat in prefixes:
         txt = re.sub(pat, '', txt, flags=re.IGNORECASE | re.MULTILINE).strip()
 
+    # URL・出典リンク除去
+    txt = _strip_urls_and_citations(txt)
+    if not txt:
+        return ""
+
     lines = [ln.rstrip() for ln in txt.splitlines()]
     meta_line_patterns = [
-        r"^(?:x|twitter|ツイッター)?(?:に|の|用)?(?:投稿(?:できる|する)?(?:文面|文章|テキスト|ポスト|形)|ポスト|ツイート)(?:案|文面|形)?(?:で|を)?(?:作成|生成|整え|まとめ|用意|仕上げ)ました[。！!]?$",
-        r"^(?:上記の(?:とおり|通り|内容|文面|文章)?(?:で)?|こちらで)?(?:ポスト|投稿|ツイート)(?:文|案|メッセージ)?を?(?:作成|生成|整え|まとめ|用意|仕上げ)しました[。！!]?$",
-        r"^(?:投稿(?:文|案)?|ポスト(?:文|案)?|ツイート(?:文|案)?|以下|こちら)(?:は|が)?(?:こちら|以下)(?:です|になります)[。！!]?$",
-        r"^(?:かしこまりました|承知しました|承知いたしました|了解しました|わかりました)[。！!]?$",
-        r"^(?:いかが(?:でしょうか|ですか)|ご(?:希望|要望)があれば.*?(?:修正|調整).*?|他(?:のパターン|案).*?)[。？?！!]?$",
+        r"^(?:はい[、,！!]?\s*)?(?:x|twitter|ツイッター)?(?:に|の|用)?(?:投稿(?:できる|する)?(?:文面|文章|テキスト|ポスト|形)|ポスト|ツイート)(?:案|文面|形)?(?:で|を)?(?:作成|生成|整え|まとめ|用意|仕上げ)(?:いた|し)?ました[。！!]?$",
+        r"^(?:上記の(?:とおり|通り|内容|文面|文章)?(?:で)?|こちらで|ご希望に(?:合わせて|沿って))?(?:ポスト|投稿|ツイート)(?:文|案|メッセージ)?を?(?:作成|生成|整え|まとめ|用意|仕上げ)(?:いた|し)?ました[。！!]?$",
+        r"^(?:(?:作成|ご提案)(?:した)?(?:投稿(?:文|案)?|ポスト(?:文|案)?|ツイート(?:文|案)?)|投稿(?:文|案)?|ポスト(?:文|案)?|ツイート(?:文|案)?|以下|こちら)(?:は|が)?(?:こちら|以下)(?:です|になります)[。：:！!]?$",
+        r"^(?:かしこまりました|承知しました|承知いたしました|了解しました|わかりました|もちろん(?:です)?)[。！!]?$",
+        r"^(?:【(?:x|twitter)?(?:投稿文?|ポスト文?|ツイート文?|本文|案\s*\d*)】)$",
+        r"^(?:いかが(?:でしょうか|ですか)|ご(?:希望|要望)があれば.*?(?:修正|調整).*?|他(?:のパターン|案).*?|必要に(?:応じて|応じ).*?調整.*?)[。？?！!]?$",
+        r"^[（(]?(?:文字数|合計)?[:：]?\s*\d+\s*文字[)）]?$",
+        r"^[-_=*]{3,}$",
     ]
     while lines:
         first_ln = lines[0].strip()
-        if not first_ln or any(re.fullmatch(p, first_ln, flags=re.IGNORECASE) for p in meta_line_patterns):
+        if not first_ln or _is_ui_noise_line(first_ln) or any(re.fullmatch(p, first_ln, flags=re.IGNORECASE) for p in meta_line_patterns):
             lines.pop(0)
         else:
             break
     while lines:
         last_ln = lines[-1].strip()
-        if not last_ln or any(re.fullmatch(p, last_ln, flags=re.IGNORECASE) for p in meta_line_patterns):
+        if not last_ln or _is_ui_noise_line(last_ln) or any(re.fullmatch(p, last_ln, flags=re.IGNORECASE) for p in meta_line_patterns):
             lines.pop()
         else:
             break
+
+    # 空行の後に「【ポイント】」「解説：」「文字数：」等の解説ブロックが続く場合は本文だけ残して切り捨てる
+    commentary_start_re = re.compile(
+        r"^(?:【?(?:ポイント|解説|意図|狙い|工夫した点|作成した意図|注意点|補足|ハッシュタグについて|文字数|出典|参考文献|参考リンク)】?[:：]?|※\s*(?:文字数|上記|必要に|ハッシュタグ|URL)|---+$)"
+    )
+    for idx in range(1, len(lines)):
+        if not lines[idx - 1].strip() and commentary_start_re.match(lines[idx].strip()):
+            head_candidate = "\n".join(lines[:idx]).strip()
+            if len(head_candidate) >= 12:
+                lines = lines[:idx]
+                while lines and not lines[-1].strip():
+                    lines.pop()
+                break
+
     txt = "\n".join(lines).strip()
-
-    if (txt.startswith('"') and txt.endswith('"')) or (txt.startswith("「") and txt.endswith("」")):
-        inner = txt[1:-1].strip()
-        if inner and '"' not in inner:
-            txt = inner
-
-    txt = txt.strip()
-    if _is_loading_status_line(txt):
+    txt = _strip_inline_speaker_and_model_prefix(txt)
+    txt = _strip_matching_outer_quotes(txt)
+    txt = _strip_urls_and_citations(txt)
+    if is_search_or_loading_output(txt) or _is_loading_status_line(txt) or _is_ui_noise_line(txt):
         return ""
     return txt
 
@@ -474,12 +1187,13 @@ def _call_openai_compatible(url: str, api_key: str, model: str, sys_prompt: str,
     headers = dict(extra_headers or {})
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    messages = []
+    if str(sys_prompt or "").strip():
+        messages.append({"role": "system", "content": sys_prompt})
+    messages.append({"role": "user", "content": user_prompt})
     payload = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": messages,
         "temperature": 0.85,
     }
     data = _http_post_json(url, payload, headers=headers)
@@ -496,11 +1210,12 @@ def _call_gemini_api(api_key: str, custom_url: str, model: str, sys_prompt: str,
         endpoint = custom_url
     else:
         endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-    payload = {
-        "systemInstruction": {"parts": [{"text": sys_prompt}]},
+    payload: dict = {
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {"temperature": 0.85},
     }
+    if str(sys_prompt or "").strip():
+        payload["systemInstruction"] = {"parts": [{"text": sys_prompt}]}
     headers = {"x-goog-api-key": api_key} if (custom_url and api_key) else {}
     data = _http_post_json(endpoint, payload, headers=headers)
     cands = data.get("candidates") or []
@@ -513,12 +1228,13 @@ def _call_gemini_api(api_key: str, custom_url: str, model: str, sys_prompt: str,
 
 def _call_claude_api(api_key: str, custom_url: str, model: str, sys_prompt: str, user_prompt: str) -> str:
     endpoint = custom_url or "https://api.anthropic.com/v1/messages"
-    payload = {
+    payload: dict = {
         "model": model or DEFAULT_MODELS["claude"],
         "max_tokens": 512,
-        "system": sys_prompt,
         "messages": [{"role": "user", "content": user_prompt}],
     }
+    if str(sys_prompt or "").strip():
+        payload["system"] = sys_prompt
     headers = {
         "x-api-key": api_key,
         "anthropic-version": "2023-06-01",
@@ -540,13 +1256,14 @@ def _call_ollama_api(custom_url: str, model: str, sys_prompt: str, user_prompt: 
         except Exception:
             chosen_model = DEFAULT_MODELS["ollama"]
     endpoint = base if base.endswith("/api/chat") else f"{base}/api/chat"
+    messages = []
+    if str(sys_prompt or "").strip():
+        messages.append({"role": "system", "content": sys_prompt})
+    messages.append({"role": "user", "content": user_prompt})
     payload = {
         "model": chosen_model,
         "stream": False,
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": messages,
     }
     data = _http_post_json(endpoint, payload, timeout=90)
     text = data.get("message", {}).get("content", "")
@@ -582,7 +1299,7 @@ def _call_duckai_http(model: str, sys_prompt: str, user_prompt: str) -> str:
         vqd = r.headers.get("x-vqd-4", "")
     if not vqd:
         raise RuntimeError("Duck.ai VQD token取得失敗")
-    combined = f"{sys_prompt}\n\n{user_prompt}"
+    combined = f"{sys_prompt}\n\n{user_prompt}" if str(sys_prompt or "").strip() else user_prompt
     payload = json.dumps({
         "model": model or DEFAULT_MODELS["duckai"],
         "messages": [{"role": "user", "content": combined}],
@@ -612,11 +1329,19 @@ def _call_duckai_http(model: str, sys_prompt: str, user_prompt: str) -> str:
                 obj = json.loads(body)
                 if obj.get("message"):
                     out.append(obj["message"])
+                    if len(out) >= 4:
+                        partial = clean_generated_post("".join(out))
+                        if is_ai_refusal_response(partial):
+                            raise AIRefusalError(f"duckai が生成を拒否しました（ポリシー制限）: {partial[:80]}")
+            except AIRefusalError:
+                raise
             except Exception:
                 pass
     res = clean_generated_post("".join(out))
     if not res:
         raise RuntimeError("Duck.ai 空レスポンス")
+    if is_ai_refusal_response(res):
+        raise AIRefusalError(f"duckai が生成を拒否しました（ポリシー制限）: {res[:80]}")
     return res
 
 
@@ -626,7 +1351,7 @@ def _call_deepai_http(api_key: str, custom_url: str, sys_prompt: str, user_promp
     if api_key:
         headers["api-key"] = api_key
     boundary = f"----XBotForm{random.randint(100000, 999999)}"
-    combined = f"{sys_prompt}\n\n{user_prompt}"
+    combined = f"{sys_prompt}\n\n{user_prompt}" if str(sys_prompt or "").strip() else user_prompt
     body = (
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="text"\r\n\r\n'
@@ -679,24 +1404,92 @@ def _is_hard_ui_footer_line(line: str) -> bool:
 
 
 def _is_loading_status_line(line: str) -> bool:
-    """AIチャットUIの『応答を生成しています』等の生成中プレースホルダ文字列か判定する"""
+    """AIチャットUIの『応答を生成しています』『ウェブを検索しています』等の検索・生成中プレースホルダ文字列か判定する"""
     s = re.sub(r"\s+", " ", str(line or "").strip()).lower()
-    if not s or len(s) > 60:
+    if not s or len(s) > 120:
         return False
-    return bool(
-        re.fullmatch(
-            r"(?:応答|回答|返信|メッセージ|テキスト|文章)?を?(?:生成|作成)(?:していま?す|中)[.。…]*",
+    if re.fullmatch(
+        r"(?:応答|回答|返信|メッセージ|テキスト|文章)?を?(?:生成|作成)(?:していま?す|中)[.。…]*",
+        s,
+    ):
+        return True
+    if re.fullmatch(
+        r"(?:考え|思考|推論|入力|処理|読み込み|ロード|準備|分析|検索|調査|リサーチ|確認|取得)中[.。…]*",
+        s,
+    ):
+        return True
+    if re.fullmatch(
+        r"(?:ウェブ|web|インターネット|ネット|最新情報|ソース|情報源|参照元|サイト|ページ|リンク|出典|検索結果)?(?:を|について|の)?(?:検索|調査|リサーチ|読み込み|読み取り|確認|取得|分析|収集|準備)(?:していま?す|中です|中)[.。…]*",
+        s,
+    ):
+        return True
+    if re.fullmatch(
+        r"(?:searching(?:\s+the\s+web|\s+online|\s+for|\s+sources?)?|web\s+search|browsing(?:\s+the\s+web)?|looking\s+up|reading(?:\s+(?:sources?|pages?|web|results?))?|checking(?:\s+sources?)?|reviewing(?:\s+sources?)?|gathering(?:\s+(?:sources?|information|results?))?|fetching|thinking|reasoning|generating(?:\s+(?:a\s+)?(?:response|reply|answer|text|message))?|loading|typing|analyzing|working(?:\s+on\s+it)?)(?:\s+[^。！？]{0,40})?[.。…]*",
+        s,
+    ):
+        return True
+    if re.fullmatch(
+        r"(?:\d+\s*(?:ステップ|steps?|件のサイト|件のソース|sources?|sites?|pages?|results?)|ステップ\s*\d+)(?:\s*(?:を検索中|を検索しています|を確認中|を読み込み中|found|read|searched))?[.。…]*",
+        s,
+    ):
+        return True
+    if (
+        len(s) <= 80
+        and not any(ch in s for ch in "。！？!?")
+        and re.search(
+            r"(?:ウェブを検索|web検索|webを検索|検索しています|検索中|サイトを読み込み|ソースを確認|情報を取得中|searching\s+the\s+web|searching\s+for|browsing|looking\s+up|reading\s+sources)",
             s,
         )
-        or re.fullmatch(
-            r"(?:考え|思考|推論|入力|処理|読み込み|ロード|準備|分析|検索)中[.。…]*",
-            s,
-        )
-        or re.fullmatch(
-            r"(?:thinking|reasoning|generating(?:\s+(?:a\s+)?(?:response|reply|answer|text|message))?|loading|typing|analyzing|searching|working(?:\s+on\s+it)?)[.。…]*",
-            s,
-        )
+    ):
+        return True
+    return False
+
+
+def is_search_or_loading_output(text: str) -> bool:
+    """
+    AIのWeb検索中・思考中・読み込み中の途中ステータス文字列のみで構成されているか判定する。
+    完了した投稿本文と誤認してXへ投稿することを防ぐための最終ガード。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return True
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if not lines:
+        return True
+    if all(_is_loading_status_line(ln) for ln in lines):
+        return True
+    if len(s) <= 95:
+        low = re.sub(r"\s+", " ", s).lower()
+        if re.search(
+            r"(?:ウェブを検索|webを検索|web検索中|インターネットを検索|最新情報を検索|検索していま?す|サイトを読み込|ソースを確認|searching\s+the\s+web|searching\s+for\s+|gathering\s+sources|checking\s+sources|reading\s+sources|generating\s+(?:response|reply|answer)|応答を生成していま?す|回答を準備していま?す)",
+            low,
+        ):
+            return True
+    return False
+
+
+def _is_web_error_line(line: str) -> bool:
+    """Web AIチャットが表示するレート制限・エラーメッセージか判定する"""
+    s = re.sub(r"\s+", " ", str(line or "").strip()).lower()
+    if not s or len(s) > 160:
+        return False
+    err_markers = (
+        "something went wrong",
+        "an error occurred",
+        "too many requests",
+        "rate limit",
+        "please try again",
+        "unable to generate",
+        "network error",
+        "failed to load",
+        "エラーが発生しました",
+        "問題が発生しました",
+        "リクエストが多すぎます",
+        "もう一度お試しください",
+        "時間を置いてお試し",
+        "生成できませんでした",
     )
+    return any(m in s for m in err_markers)
 
 
 def _is_ui_noise_line(line: str, extra_ui_set: set[str] | None = None) -> bool:
@@ -706,21 +1499,23 @@ def _is_ui_noise_line(line: str, extra_ui_set: set[str] | None = None) -> bool:
     low = re.sub(r"\s+", " ", s).lower()
     if extra_ui_set and len(s) <= 50 and not any(ch in s for ch in "。！？!?") and low in extra_ui_set:
         return True
-    if _is_hard_ui_footer_line(s) or _is_loading_status_line(s):
+    if _is_hard_ui_footer_line(s) or _is_loading_status_line(s) or _is_web_error_line(s):
         return True
     noise_exact = {
         "copy", "copy code", "コピー", "コードをコピー",
-        "regenerate", "再生成", "retry", "やり直す", "もう一度試す",
-        "share", "共有", "feedback", "good response", "bad response",
-        "良い回答", "悪い回答", "高く評価", "低く評価",
+        "regenerate", "再生成", "retry", "やり直す", "もう一度試す", "再試行",
+        "share", "共有", "download", "ダウンロード", "edit", "編集",
+        "feedback", "good response", "bad response",
+        "良い回答", "悪い回答", "高く評価", "低く評価", "いいね", "よくない",
         "new chat", "新しいチャット", "clear", "クリア", "履歴を消去", "チャットを消去",
         "send", "送信", "stop", "停止", "生成を停止", "stop generating",
         "ask anything", "ask duck.ai", "何でも聞いてください", "メッセージを入力",
-        "message duck.ai", "duck.ai", "draft", "下書き", "show draft",
+        "message duck.ai", "duck.ai", "draft", "下書き", "ドラフト", "show draft",
+        "text", "plaintext", "plain text", "markdown", "md",
         "投稿文はこちらです。", "投稿文はこちらです",
         "最新の回答へ移動", "下にスクロール", "scroll to bottom", "scroll down",
         "ツール", "tools", "速い", "fast", "思考", "thinking", "pro",
-        "思考プロセス", "推論を表示", "show thinking",
+        "思考プロセス", "推論を表示", "show thinking", "show more", "もっと見る",
         "thinking...", "考え中...", "生成中...", "typing...",
         "ai can make mistakes.", "ai can make mistakes",
         "aiは間違いを犯すことがあります。", "aiは間違いを犯すことがあります",
@@ -732,6 +1527,11 @@ def _is_ui_noise_line(line: str, extra_ui_set: set[str] | None = None) -> bool:
     }
     if low in noise_exact:
         return True
+    if len(s) <= 60 and not any(ch in s for ch in "。！？!?"):
+        # 「下書き コピー」「text コピー」「コピー 共有 ダウンロード」等の複合UIヘッダー/ツールバー行
+        toks = [t for t in re.split(r"[\s\t|/・:：]+", low) if t]
+        if toks and all(t in noise_exact for t in toks):
+            return True
     if len(s) <= 45:
         # 例: "Duck.aiの発言", "ChatGPTの発言", "GPT-6 Luna", "Claude 3.5 Haiku", "Llama 3.3 70B", "o3-mini"
         if re.fullmatch(
@@ -749,13 +1549,128 @@ def _is_ui_noise_line(line: str, extra_ui_set: set[str] | None = None) -> bool:
             low,
         ):
             return True
+    if len(s) <= 65:
+        if re.fullmatch(
+            r"(?:"
+            r"\d+(?:\.\d+)?\s*(?:秒|s|ms|分|m)\s*(?:かかりました|考えました|思考しました|推論しました)(?:\s*[·・•|/]\s*\d+\s*(?:ステップ|steps?|件))?(?:\s*[>›»])?"
+            r"|(?:thought|reasoned|worked|thinking)\s+for\s+\d+(?:\.\d+)?\s*(?:s|sec(?:onds?)?|m|min(?:utes?)?)(?:\s*[·・•|/]\s*\d+\s*steps?)?(?:\s*[>›»])?"
+            r"|\d+(?:\.\d+)?s\s*[·・•|/]\s*\d+\s*steps?(?:\s*[>›»])?"
+            r")",
+            low,
+        ):
+            return True
     if re.fullmatch(r"\d+\s*/\s*\d+", low) or re.fullmatch(r"[・•.\-_=|/\\#*]+", low):
         return True
     return False
 
 
-def _clean_extracted_web_noise(text: str, ui_tokens: list[str] | None = None) -> str:
+_PROMPT_LEAK_MARKERS = (
+    "# 導入文",
+    "# あなたの役割",
+    "# キャラ設定",
+    "# ターゲット層",
+    "# ポストの目的",
+    "# アカウント知識DB",
+    "# 投稿テーマ（切り口）",
+    "# 具体的なCTA（行動喚起）",
+    "# 口調・文体ルール",
+    "# 今回のポスト条件・依頼内容",
+    "# ポスト作成指示",
+    "# 作成方針（自動選定）",
+    "# NGルール",
+    "# 出力ルール",
+    "# 00. 導入文",
+    "# 01. あなたの役割",
+    "# 02. キャラ設定",
+    "# 03. ターゲット層",
+    "# 04. ポストの目的",
+    "# 05. アカウント知識DB",
+    "# 06. 投稿テーマ（切り口）",
+    "# 07. 具体的なCTA（行動喚起）",
+    "# 08. 口調・文体ルール",
+    "# 09. 今回のポスト条件・依頼内容",
+    "# 10. ポスト作成指示",
+    "# 11. 作成方針（自動選定）",
+    "# 12. NGルール",
+    "# 13. 出力ルール",
+    "# 01. アカウントの役割・発信目的",
+    "# 02. キャラクター設定",
+    "# 03. 強み・アピールポイント（USP）",
+    "# 04. ターゲット層・読者心理",
+    "# 05. 発信する専門知識・前提情報",
+    "# 06. 投稿の目的・役割",
+    "# 07. 投稿テーマ・カテゴリー",
+    "# 08. 投稿の切り口・視点",
+    "# 09. 投稿作成ルール・構成",
+    "# 10. 口調・文体ルール",
+    "# 11. 情報の正確性・信頼性",
+    "# 12. CTA・読者への行動設計",
+    "# 13. お手本サンプル",
+    "# 14. NGルール",
+    "# 15. 出力ルール",
+    "【キャラ設定】",
+    "【自店の強み・アピールポイント（USP）】",
+    "【ターゲット層】",
+    "【投稿テーマ（切り口）】",
+    "【プロンプト】",
+    "【今回の発信テーマ】",
+    "【今回の切り口・トピック】",
+    "【具体的なCTA（行動喚起）】",
+    "【口調・文体ルール】",
+    "【お手本サンプル】",
+    "【NGルール】",
+    "【出力ルール】",
+)
+
+
+def _contains_prompt_leak(text: str) -> bool:
+    s = str(text or "")
+    hits = sum(1 for m in _PROMPT_LEAK_MARKERS if m in s)
+    return hits >= 2
+
+
+def _strip_leaked_prompt_prefix(text: str, sent_prompt: str = "") -> str:
+    """万一プロンプト見出しが本文先頭に混入していた場合、最後のプロンプト区切り以降だけを取り出す"""
+    s = str(text or "")
+    if not s:
+        return ""
+    anchor = _build_prompt_anchor(sent_prompt) if sent_prompt else ""
+    if anchor:
+        comp_anchor = re.sub(r"\s+", "", anchor)
+        cbuf = []
+        idx_map = []
+        for idx, ch in enumerate(s):
+            if not ch.isspace():
+                cbuf.append(ch)
+                idx_map.append(idx)
+        cstr = "".join(cbuf)
+        pos = cstr.rfind(comp_anchor)
+        if pos >= 0:
+            raw_end = idx_map[pos + len(comp_anchor) - 1] + 1
+            after = s[raw_end:].strip()
+            if after:
+                return after
+    # 末尾アンカーが折り畳まれて見えない場合は、プロンプト構造に存在するブロック見出し以降をスキップ
+    lines = s.splitlines()
+    last_prompt_idx = -1
+    for i, ln in enumerate(lines):
+        st = ln.strip()
+        if any(m in st for m in _PROMPT_LEAK_MARKERS):
+            last_prompt_idx = i
+    if last_prompt_idx >= 0:
+        # 最後の見出しの次の値ブロックがプロンプト末尾（出力ルール等）なら、空行の次から返す
+        tail_lines = lines[last_prompt_idx + 1:]
+        for j, tln in enumerate(tail_lines):
+            if not tln.strip() and j + 1 < len(tail_lines):
+                cand = "\n".join(tail_lines[j + 1:]).strip()
+                if cand and not _contains_prompt_leak(cand):
+                    return cand
+    return s
+
+
+def _clean_extracted_web_noise(text: str, ui_tokens: list[str] | None = None, sent_prompt: str = "") -> str:
     """AIチャットUIのボタン表記・発言者名・モデル名・下部ツールバー・免責フッター等を除去する"""
+    s = _strip_leaked_prompt_prefix(text, sent_prompt=sent_prompt) if _contains_prompt_leak(text) else str(text or "")
     extra_ui_set: set[str] = set()
     for tok in (ui_tokens or []):
         for part in str(tok or "").splitlines():
@@ -763,7 +1678,7 @@ def _clean_extracted_web_noise(text: str, ui_tokens: list[str] | None = None) ->
             if p and len(p) <= 50 and not any(ch in p for ch in "。！？!?"):
                 extra_ui_set.add(p)
 
-    lines = [ln.rstrip() for ln in str(text or "").splitlines()]
+    lines = [ln.rstrip() for ln in s.splitlines()]
     # 明確な下部UIフッター境界が見つかった場合、その行以降を切り捨てる
     for idx, ln in enumerate(lines):
         if _is_hard_ui_footer_line(ln):
@@ -785,13 +1700,13 @@ def _probe_web_ai_state(
 ) -> dict:
     """
     1回の page.evaluate で
-      - 最新アシスタント回答テキスト（UIノイズ除去済み）
-      - 生成中判定（祖先要素の非表示・opacity:0考慮、大文字小文字不問Stop/停止ボタン、SVG停止矩形、生成中テキスト）
-      - 回答完了フッターボタン数（thumbs/good/bad/share/regenerate 等。※カード内コピーボタン除外）
+      - 最後のユーザー発言要素（lastUserNode）より後ろにある最新アシスタント回答候補
+      - 下書きカード / コードブロック候補（isCard=True）と通常ターン候補の両方
+      - 生成中判定 / エラー表示判定 / 回答完了フッターボタン数
     を同時取得する。
     """
     js = r"""
-    ({ anchor, anchorShort, promptHead }) => {
+    ({ anchor, anchorShort, promptHead, promptMarkers }) => {
         const compact = (s) => (s || '').replace(/\s+/g, '');
         const cAnchor = compact(anchor);
         const cAnchorShort = compact(anchorShort);
@@ -850,8 +1765,14 @@ def _probe_web_ai_state(
                     if (t && t.length <= 50 && !/[。！？!?]/.test(t)) toks.push(t);
                     const aria = (el.getAttribute && el.getAttribute('aria-label')) ? el.getAttribute('aria-label').trim() : '';
                     if (aria && aria.length <= 50 && !/[。！？!?]/.test(aria)) toks.push(aria);
+                    // カードヘッダー（「下書き | コピー」のような短い親バー）もUIトークンとして収集
+                    const p = el.parentElement;
+                    if (p && p !== root && p.querySelectorAll && !p.querySelector('p, pre, code, article')) {
+                        const pt = (p.innerText || '').trim();
+                        if (pt && pt.length <= 40 && !/[。！？!?]/.test(pt)) toks.push(pt);
+                    }
                 });
-                const chromeEls = root.querySelectorAll('nav, footer, aside, header');
+                const chromeEls = root.querySelectorAll('nav, footer, aside, header, [role="toolbar"]');
                 chromeEls.forEach((el) => {
                     if (el.querySelector && el.querySelector('p, pre, code, article')) return;
                     const t = (el.innerText || '').trim();
@@ -861,8 +1782,9 @@ def _probe_web_ai_state(
             return toks;
         };
 
-        // 1) 生成中判定
+        // 1) 生成中・Web検索中判定
         let generating = false;
+        let searching = false;
         const btns = document.querySelectorAll('button, [role="button"]');
         for (const b of btns) {
             if (b.disabled || (b.getAttribute && b.getAttribute('aria-disabled') === 'true')) continue;
@@ -876,12 +1798,11 @@ def _probe_web_ai_state(
                 aria.includes('停止') || aria.includes('ストップ') || aria.includes('中断') || aria.includes('中止') || aria.includes('キャンセル') ||
                 title.includes('stop') || title.includes('cancel') || title.includes('停止') || title.includes('中止') ||
                 tid.includes('stop') || tid.includes('abort') ||
-                txt === '生成を停止' || txt === 'stop generating' || txt === 'stop' || txt === '停止' || txt === '中止'
+                txt === '生成を停止' || txt === '検索を停止' || txt === 'stop generating' || txt === 'stop' || txt === '停止' || txt === '中止'
             ) {
                 generating = true;
                 break;
             }
-            // 入力フォーム内の停止ボタン（四角SVGのみ。空欄時の通常submit/ボイスボタンは停止扱いしない）を検知
             const formEl = b.closest ? b.closest('form') : null;
             if (formEl || (b.parentElement && b.parentElement.querySelector && b.parentElement.querySelector('textarea, [contenteditable="true"]'))) {
                 const svg = b.querySelector('svg');
@@ -890,7 +1811,7 @@ def _probe_web_ai_state(
                     const others = svg.querySelectorAll('path, circle, polygon, polyline, line');
                     if (
                         rects.length === 1 &&
-                        others.length === 0 &&
+                        others.length <= 1 &&
                         !aria.includes('send') && !aria.includes('送信') &&
                         !aria.includes('mic') && !aria.includes('voice') && !aria.includes('ボイス') && !aria.includes('音声') && !aria.includes('マイク') &&
                         !aria.includes('attach') && !aria.includes('upload') && !aria.includes('添付') &&
@@ -904,23 +1825,33 @@ def _probe_web_ai_state(
         }
 
         const mainRoot = document.querySelector('main') || document.body;
-        if (!generating && mainRoot && mainRoot.querySelector) {
-            const busyEl = mainRoot.querySelector('[aria-busy="true"], [data-is-streaming="true"], [data-streaming="true"]');
-            if (busyEl && isActuallyVisible(busyEl)) {
-                generating = true;
+        if (mainRoot && mainRoot.querySelectorAll) {
+            const busyEls = mainRoot.querySelectorAll('[aria-busy="true"], [data-is-streaming="true"], [data-streaming="true"], [role="progressbar"], [data-testid*="searching" i], [data-testid*="spinner" i], [class*="animate-spin" i], [class*="streaming" i]');
+            for (const busyEl of busyEls) {
+                if (busyEl.closest && busyEl.closest('header, nav, aside, form')) continue;
+                if (isActuallyVisible(busyEl)) {
+                    generating = true;
+                    break;
+                }
             }
         }
         const mainText = (mainRoot && mainRoot.innerText) ? mainRoot.innerText : '';
-        if (!generating && mainText) {
-            const tail = mainText.slice(-1500);
-            if (/(?:^|\n)\s*(?:応答を生成しています|回答を生成しています|返信を生成しています|生成中|考え中|Generating response|Thinking\.{0,3})[.。…]*\s*(?:$|\n)/i.test(tail)) {
+        if (mainText) {
+            const tail = mainText.slice(-1800);
+            if (/(?:^|\n)\s*(?:応答|回答|返信|メッセージ)?を?(?:生成|作成)(?:していま?す|中)|(?:考え|思考|推論|入力|処理|読み込み|準備|分析)中|Generating\s*(?:response|reply|answer)?|Thinking(?:\.{0,3}|…)/i.test(tail)) {
+                generating = true;
+            }
+            if (/(?:^|\n)\s*(?:ウェブ|web|インターネット|最新情報|ソース|情報源|サイト|ページ)?を?(?:検索|調査|リサーチ|読み込み|読み取り|確認|取得)(?:していま?す|中)|Searching(?:\s+the\s+web|\s+for|\s+\d+\s*(?:sources?|sites?))?|Browsing(?:\s+the\s+web)?|Looking\s+up|Reading\s+(?:sources?|pages?|web)|Checking\s+sources|Gathering\s+sources/i.test(tail)) {
+                searching = true;
                 generating = true;
             }
         }
 
-        // 2) 回答完了時の下部アクションボタン数（thumbs/good/bad/regenerate 等、ヘッダー共有やカード内コピー除外）
+        // 2) 回答完了時の下部アクションボタン数（最後のユーザー発言以降に絞る）
         let footerActionCount = 0;
         const actionBtns = mainRoot ? mainRoot.querySelectorAll('button, [role="button"]') : [];
+        // lastUserNode は下で解決されるためここでは全候補を一旦保持し、後で加算する
+        const actionCandidates = [];
         for (const b of actionBtns) {
             if (b.closest && b.closest('header, nav, aside, form')) continue;
             if (!isActuallyVisible(b)) continue;
@@ -939,15 +1870,156 @@ def _probe_web_ai_state(
                 meta.includes('いいね') || meta.includes('よくない') || meta.includes('役立つ') || meta.includes('役に立たない') ||
                 meta.includes('再生成') || meta.includes('やり直') || meta.includes('もう一度')
             ) {
+                actionCandidates.push(b);
+            }
+        }
+
+        // 3) 最後のユーザー発言要素 (lastUserNode) を特定し、その後ろだけから回答を抽出
+        let lastUserNode = null;
+        if (mainRoot && mainRoot.querySelectorAll) {
+            const userSelList = [
+                '[data-message-author-role="user"]',
+                '[data-author="user"]',
+                '[data-role="user"]',
+                '[data-testid="user-message"]',
+                '[class*="user-message"]',
+                '[class*="human-message"]',
+            ];
+            for (const uSel of userSelList) {
+                const uNodes = Array.from(mainRoot.querySelectorAll(uSel)).filter(isActuallyVisible);
+                if (uNodes.length) {
+                    lastUserNode = uNodes[uNodes.length - 1];
+                    break;
+                }
+            }
+            if (!lastUserNode) {
+                const probes = [promptHead, ...(promptMarkers || [])].filter(Boolean);
+                const msgNodes = Array.from(mainRoot.querySelectorAll('article, section, [data-testid], [class*="message"], [class*="turn"], div'));
+                let bestCandidate = null;
+                for (let i = msgNodes.length - 1; i >= 0; i--) {
+                    const el = msgNodes[i];
+                    if (el.closest && el.closest('form, header, nav, aside, footer')) continue;
+                    if (el.querySelector && el.querySelector('textarea, [contenteditable="true"]')) continue;
+                    if (!isActuallyVisible(el)) continue;
+                    const t = (el.innerText || '').trim();
+                    if (!t || t.length > 8000) continue;
+                    const hit = probes.some(p => t.includes(p));
+                    if (hit) {
+                        // もし既に選んだ子要素の祖先なら親は選ばない（最も具体的なメッセージ要素を保持）
+                        if (bestCandidate && el.contains(bestCandidate)) continue;
+                        bestCandidate = el;
+                    }
+                }
+                if (bestCandidate) lastUserNode = bestCandidate;
+            }
+        }
+
+        const isAfterLastUser = (el) => {
+            if (!lastUserNode) return true;
+            if (el === lastUserNode || el.contains(lastUserNode) || lastUserNode.contains(el)) return false;
+            return (lastUserNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+        };
+
+        for (const ab of actionCandidates) {
+            if (!lastUserNode || isAfterLastUser(ab)) {
                 footerActionCount++;
             }
         }
 
-        // 3) 回答本文候補を複数収集し、Python側でノイズ・挨拶行除去後に空でない最良候補を採用する
+        const BLOCK_TAGS = new Set([
+            'DIV', 'P', 'LI', 'BR', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+            'BLOCKQUOTE', 'ARTICLE', 'SECTION', 'TR', 'UL', 'OL',
+        ]);
+        const isSkippedChromeEl = (el) => {
+            if (!el || el.nodeType !== 1) return false;
+            const tag = el.tagName;
+            if (tag === 'BUTTON' || tag === 'SUMMARY' || tag === 'SVG' || tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' || tag === 'ASIDE' || tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT' || tag === 'SCRIPT' || tag === 'STYLE') {
+                return true;
+            }
+            const role = (el.getAttribute && el.getAttribute('role')) ? el.getAttribute('role').toLowerCase() : '';
+            if (role === 'button' || role === 'toolbar' || role === 'navigation') return true;
+            if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
+            if (!isActuallyVisible(el)) return true;
+            const r = el.getBoundingClientRect();
+            // sr-only / visually-hidden (1px x 1px 等) を除外
+            if (r.width <= 2 && r.height <= 2) return true;
+            // Venice 等の思考時間トグル（「5sかかりました · 1ステップ」）や折り畳みトグルを除外
+            if (el.hasAttribute && el.hasAttribute('aria-expanded') && !el.querySelector('p, pre, code, article')) {
+                const rawExp = (el.innerText || '').trim();
+                if (rawExp.length <= 65 && !/[。！？!?]/.test(rawExp)) return true;
+            }
+            const rawSelf = (el.innerText || '').trim();
+            if (rawSelf.length <= 65 && /^(?:\d+(?:\.\d+)?\s*(?:s|ms|秒|分|m)\s*(?:かかりました|考えました|思考しました)|(?:thought|reasoned|worked)\s+for\s+\d+|\d+(?:\.\d+)?s\s*[·・•|/]\s*\d+\s*steps?|思考プロセス|推論プロセス)/i.test(rawSelf)) {
+                return true;
+            }
+            // ボタンを含む短いカードヘッダー行（「下書き | コピー」等）を除外
+            if (el.querySelector && el.querySelector('button, [role="button"]') && !el.querySelector('p, pre, code, article')) {
+                if (rawSelf.length <= 45 && !/[。！？!?]/.test(rawSelf)) return true;
+            }
+            return false;
+        };
+        const extractCleanDomText = (root, rangeFilter) => {
+            if (!root) return '';
+            const parts = [];
+            const walk = (node) => {
+                if (!node) return;
+                if (rangeFilter && !rangeFilter(node)) return;
+                if (node.nodeType === 3) {
+                    const v = node.nodeValue || '';
+                    if (v) parts.push(v);
+                    return;
+                }
+                if (node.nodeType !== 1) return;
+                if (isSkippedChromeEl(node)) return;
+                if (node.tagName === 'BR') {
+                    parts.push('\n');
+                    return;
+                }
+                const isBlk = BLOCK_TAGS.has(node.tagName);
+                if (isBlk && parts.length && !String(parts[parts.length - 1]).endsWith('\n')) {
+                    parts.push('\n');
+                }
+                for (const ch of node.childNodes) {
+                    walk(ch);
+                }
+                if (isBlk && parts.length && !String(parts[parts.length - 1]).endsWith('\n')) {
+                    parts.push('\n');
+                }
+            };
+            walk(root);
+            return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
+        };
+
+        // lastUserNode が見つかった場合、その要素の後ろ〜入力フォーム直前までの範囲テキストもクリーンに取る
+        let afterUserRangeText = '';
+        if (lastUserNode && mainRoot) {
+            try {
+                const composer = mainRoot.querySelector('form, textarea, [contenteditable="true"]');
+                afterUserRangeText = extractCleanDomText(mainRoot, (nd) => {
+                    if (nd === mainRoot) return true;
+                    if (nd.contains && nd.contains(lastUserNode)) return true;
+                    if (nd === lastUserNode || lastUserNode.contains(nd)) return false;
+                    if ((lastUserNode.compareDocumentPosition(nd) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
+                    if (composer && !composer.contains(lastUserNode)) {
+                        if (nd === composer || composer.contains(nd)) return false;
+                        if ((composer.compareDocumentPosition(nd) & Node.DOCUMENT_POSITION_PRECEDING) === 0 && !nd.contains(composer)) return false;
+                    }
+                    return true;
+                });
+            } catch (_) {}
+        }
+
+        // 4) アシスタント回答候補（カード/pre 候補 と 通常ターン候補）を収集
+        const cardSelectors = [
+            'main pre code',
+            'main pre',
+        ];
         const turnSelectors = [
             '[data-message-author-role="assistant"]',
-            '[data-testid="assistant-message"]',
+            '[data-author="assistant"]',
             '[data-role="assistant"]',
+            '[data-testid="assistant-message"]',
+            '[data-testid*="assistant"]',
             'model-response',
             '.font-claude-response',
             '.message.bot',
@@ -956,89 +2028,184 @@ def _probe_web_ai_state(
             '[class*="assistant-message"]',
             '[data-testid="conversation-turn"]',
             '[data-testid="chat-message"]',
+            '[data-testid="message"]',
             'article',
             'main [class*="markdown"]',
             'main [class*="prose"]',
             '.prose',
-            'main pre, main code',
         ];
+
+        const candidates = [];
+        const seenCand = new Set();
+        const pushCandidates = (sels, isCard, requireAfterUser) => {
+            for (const sel of sels) {
+                const nodes = Array.from(document.querySelectorAll(sel));
+                for (let i = nodes.length - 1; i >= 0; i--) {
+                    const node = nodes[i];
+                    if (node.closest && node.closest('header, nav, aside, footer, form')) continue;
+                    if (node.querySelector && node.querySelector('textarea, [contenteditable="true"]')) continue;
+                    if (!isActuallyVisible(node)) continue;
+                    const afterU = isAfterLastUser(node);
+                    if (requireAfterUser && !afterU) continue;
+                    let txt = extractCleanDomText(node) || (node.innerText || '').trim();
+                    if (!txt) continue;
+                    const compTxt = compact(txt);
+                    if ((cAnchor && compTxt.includes(cAnchor)) || (cAnchorShort && cAnchorShort.length >= 6 && compTxt.includes(cAnchorShort))) {
+                        txt = sliceAfterAnchor(txt);
+                    } else if (!afterU && promptHead && txt.startsWith(promptHead)) {
+                        continue;
+                    }
+                    if (txt && txt.length >= 4 && txt.length <= 12000) {
+                        const key = `${isCard ? 'C' : 'T'}:${txt}`;
+                        if (!seenCand.has(key)) {
+                            seenCand.add(key);
+                            candidates.push({
+                                text: txt,
+                                isCard,
+                                afterUser: afterU,
+                                uiTokens: collectUiTokens(node),
+                            });
+                            if (candidates.length >= 16) return;
+                        }
+                    }
+                }
+                if (candidates.length >= 16) return;
+            }
+        };
+
+        if (lastUserNode) {
+            pushCandidates(cardSelectors, true, true);
+            pushCandidates(turnSelectors, false, true);
+        }
+        if (candidates.length === 0) {
+            pushCandidates(cardSelectors, true, false);
+            pushCandidates(turnSelectors, false, false);
+        }
+
         const bodyTxt = mainText || ((document.body && document.body.innerText) ? document.body.innerText : '');
         const compBody = compact(bodyTxt);
         const bodyTail = ((cAnchor && compBody.includes(cAnchor)) || (cAnchorShort && cAnchorShort.length >= 6 && compBody.includes(cAnchorShort)))
             ? sliceAfterAnchor(bodyTxt)
             : '';
 
-        const candidates = [];
-        const seenCand = new Set();
-        for (const sel of turnSelectors) {
-            const nodes = Array.from(document.querySelectorAll(sel));
-            for (let i = nodes.length - 1; i >= 0; i--) {
-                const node = nodes[i];
-                if (node.querySelector && node.querySelector('textarea, [contenteditable="true"]')) {
-                    continue;
-                }
-                let txt = (node.innerText || '').trim();
-                if (!txt) continue;
-                const compTxt = compact(txt);
-                if ((cAnchor && compTxt.includes(cAnchor)) || (cAnchorShort && cAnchorShort.length >= 6 && compTxt.includes(cAnchorShort))) {
-                    txt = sliceAfterAnchor(txt);
-                } else if (promptHead && txt.startsWith(promptHead)) {
-                    continue;
-                }
-                if (txt && txt.length >= 4 && txt.length <= 12000 && !seenCand.has(txt)) {
-                    seenCand.add(txt);
-                    candidates.push({
-                        text: txt,
-                        uiTokens: collectUiTokens(node),
-                    });
-                    if (candidates.length >= 8) break;
-                }
+        // エラーバナー検出
+        let errorBanner = '';
+        const tailLow = bodyTxt.slice(-1200).toLowerCase();
+        const errPats = [
+            'something went wrong', 'an error occurred', 'too many requests',
+            'rate limit', 'エラーが発生しました', '問題が発生しました',
+            'リクエストが多すぎます', 'もう一度お試しください',
+        ];
+        for (const ep of errPats) {
+            if (tailLow.includes(ep)) {
+                errorBanner = ep;
+                break;
             }
-            if (candidates.length >= 8) break;
         }
 
         return JSON.stringify({
             candidates,
+            afterUserRangeText,
+            hasUserNode: Boolean(lastUserNode),
             bodyTail,
             body: bodyTxt,
             bodyUiTokens: collectUiTokens(mainRoot),
             generating,
+            searching,
             footerActionCount,
+            errorBanner,
         });
     }
     """
-    prompt_head = (sent_prompt or "")[:18].strip()
+    prompt_head = (sent_prompt or "").splitlines()[0][:18].strip() if sent_prompt else ""
     anchor_short = (prompt_anchor or "")[-10:]
     try:
-        raw_res = page.evaluate(js, {"anchor": prompt_anchor, "anchorShort": anchor_short, "promptHead": prompt_head})
+        raw_res = page.evaluate(
+            js,
+            {
+                "anchor": prompt_anchor,
+                "anchorShort": anchor_short,
+                "promptHead": prompt_head,
+                "promptMarkers": list(_PROMPT_LEAK_MARKERS),
+            },
+        )
         if not raw_res:
-            return {"text": "", "generating": False, "footer_action_count": 0}
+            return {"text": "", "generating": False, "searching": False, "footer_action_count": 0, "error_banner": ""}
         obj = json.loads(raw_res)
         cands = obj.get("candidates") or []
+        after_range_raw = obj.get("afterUserRangeText", "")
+        has_user_node = bool(obj.get("hasUserNode"))
         body_tail = obj.get("bodyTail", "")
         cur_body = obj.get("body", "")
         body_ui_tokens = obj.get("bodyUiTokens") or []
         generating = bool(obj.get("generating"))
+        searching = bool(obj.get("searching"))
         footer_cnt = int(obj.get("footerActionCount") or 0)
+        error_banner = str(obj.get("errorBanner") or "")
 
-        tail_clean = _clean_extracted_web_noise(body_tail, ui_tokens=body_ui_tokens) if body_tail else ""
-        tail_post = clean_generated_post(tail_clean) if tail_clean else ""
+        def _looks_like_post_card(p: str) -> bool:
+            if not p or len(p) < 12:
+                return False
+            low_p = p.lstrip()
+            # 生JSONやHTMLタグ塊は投稿カード扱いしない
+            if low_p.startswith(("{", "[", "<html", "<!doctype")):
+                return False
+            return True
 
-        best_extracted = ""
-        best_post = ""
-        for cand in cands:
+        best_card_post = ""
+        best_card_ext = ""
+        best_turn_post = ""
+        best_turn_ext = ""
+
+        # afterUser=True の候補を最優先（見つからない場合のみ False も見る）
+        has_after_cands = any(bool(c.get("afterUser")) for c in cands)
+        filtered_cands = [c for c in cands if (not has_after_cands or c.get("afterUser"))]
+
+        for cand in filtered_cands:
             c_txt = cand.get("text", "")
             c_tokens = cand.get("uiTokens") or body_ui_tokens
-            ext = _clean_extracted_web_noise(c_txt, ui_tokens=c_tokens)
+            ext = _clean_extracted_web_noise(c_txt, ui_tokens=c_tokens, sent_prompt=sent_prompt)
             post_chk = clean_generated_post(ext)
-            if post_chk and (not best_post or len(post_chk) > len(best_post)):
-                best_extracted = ext
-                best_post = post_chk
+            if not post_chk or _contains_prompt_leak(post_chk):
+                continue
+            if cand.get("isCard"):
+                if _looks_like_post_card(post_chk) and (not best_card_post or len(post_chk) > len(best_card_post)):
+                    best_card_post = post_chk
+                    best_card_ext = ext
+            else:
+                if not best_turn_post or len(post_chk) > len(best_turn_post):
+                    best_turn_post = post_chk
+                    best_turn_ext = ext
 
-        if tail_post and (not best_post or (len(tail_post) > len(best_post) + 8 and best_post in tail_post)):
-            best_extracted = tail_clean
-            best_post = tail_post
+        # もし下書き/コードカードが存在し、ターン全体テキストがそのカード本文を内包しているなら
+        # カード内側（「下書き」「投稿文はこちらです」除外済み）を最優先する
+        best_extracted = ""
+        best_post = ""
+        if best_card_post and (not best_turn_post or best_card_post in best_turn_post or len(best_card_post) >= 20):
+            best_extracted = best_card_ext
+            best_post = best_card_post
+        elif best_turn_post:
+            best_extracted = best_turn_ext
+            best_post = best_turn_post
 
+        # lastUserNode 以降の Range テキストによる補完（クラス名変更に強いフォールバック）
+        if has_user_node and after_range_raw:
+            range_clean = _clean_extracted_web_noise(after_range_raw, ui_tokens=body_ui_tokens, sent_prompt=sent_prompt)
+            range_post = clean_generated_post(range_clean)
+            if range_post and not _contains_prompt_leak(range_post):
+                if not best_post or (not best_card_post and best_post in range_post and len(range_post) > len(best_post) + 4):
+                    best_extracted = range_clean
+                    best_post = range_post
+
+        # bodyTail による補完
+        tail_clean = _clean_extracted_web_noise(body_tail, ui_tokens=body_ui_tokens, sent_prompt=sent_prompt) if body_tail else ""
+        tail_post = clean_generated_post(tail_clean) if tail_clean else ""
+        if tail_post and not _contains_prompt_leak(tail_post):
+            if not best_post or (not best_card_post and best_post in tail_post and len(tail_post) > len(best_post) + 8):
+                best_extracted = tail_clean
+                best_post = tail_post
+
+        # 最終フォールバック: before_body との差分行
         if not best_post and cur_body and cur_body != before_body:
             before_set = {re.sub(r"\s+", "", ln) for ln in before_body.splitlines() if ln.strip()}
             prompt_set = {re.sub(r"\s+", "", ln) for ln in sent_prompt.splitlines() if ln.strip()}
@@ -1055,19 +2222,21 @@ def _probe_web_ai_state(
                     continue
                 new_lines.append(st)
             if new_lines:
-                diff_clean = _clean_extracted_web_noise("\n".join(new_lines), ui_tokens=body_ui_tokens)
+                diff_clean = _clean_extracted_web_noise("\n".join(new_lines), ui_tokens=body_ui_tokens, sent_prompt=sent_prompt)
                 diff_post = clean_generated_post(diff_clean)
-                if diff_post:
+                if diff_post and not _contains_prompt_leak(diff_post):
                     best_extracted = diff_clean
                     best_post = diff_post
 
         return {
-            "text": best_extracted,
+            "text": best_post or best_extracted,
             "generating": generating,
+            "searching": searching,
             "footer_action_count": footer_cnt,
+            "error_banner": error_banner,
         }
     except Exception:
-        return {"text": "", "generating": False, "footer_action_count": 0}
+        return {"text": "", "generating": False, "searching": False, "footer_action_count": 0, "error_banner": ""}
 
 
 def _extract_last_assistant_text(
@@ -1089,49 +2258,69 @@ def _is_web_ai_still_generating(page) -> bool:
 
 
 def _dismiss_nologin_intro_dialogs(page):
-    """Duck.ai / TalkAI / Venice 等で初回表示される同意・開始ボタンを自動クリック（高速JS事前判定付き）"""
-    btn_texts = (
-        "Get Started",
-        "Agree and Continue",
-        "Agree & Continue",
-        "I Agree",
-        "Accept",
-        "Continue",
-        "Start Chatting",
+    """Duck.ai / TalkAI / Venice 等で初回表示される複数段階の同意・開始ボタンを自動クリック"""
+    strong_labels = (
+        "get started",
+        "agree and continue",
+        "agree & continue",
+        "i agree",
+        "accept",
+        "start chatting",
         "同意して続行",
         "同意する",
+        "チャットを始める",
         "はじめる",
         "始める",
+    )
+    dialog_only_labels = (
+        "continue",
+        "next",
+        "ok",
         "次へ",
         "閉じる",
     )
-    try:
-        has_candidate = page.evaluate(
-            """(labels) => {
-                const set = new Set(labels.map(x => x.toLowerCase()));
-                const els = document.querySelectorAll('button, [role="button"]');
-                for (const el of els) {
-                    const r = el.getBoundingClientRect();
-                    if (r.width <= 0 || r.height <= 0) continue;
-                    const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase();
-                    if (set.has(txt)) return true;
+    js_click_intro = """({ strongLabels, dialogLabels }) => {
+        const strongSet = new Set(strongLabels.map(x => x.toLowerCase()));
+        const dialogSet = new Set(dialogLabels.map(x => x.toLowerCase()));
+        const hasChatInput = Array.from(document.querySelectorAll('textarea:not([disabled]):not([name="q"]):not([name="searchbox_input"]), div[contenteditable="true"]'))
+            .some(el => {
+                const st = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return st && st.display !== 'none' && st.visibility !== 'hidden' && r.width >= 60 && r.height >= 16;
+            });
+        const els = document.querySelectorAll('button, [role="button"]');
+        for (const el of els) {
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+            const st = window.getComputedStyle(el);
+            if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase();
+            if (strongSet.has(txt)) {
+                el.click();
+                return txt;
+            }
+            if (dialogSet.has(txt)) {
+                const inDialog = Boolean(el.closest && el.closest('[role="dialog"], [aria-modal="true"], [class*="modal" i], [class*="dialog" i], [class*="onboarding" i], [class*="consent" i], [class*="privacy" i]'));
+                if (inDialog || !hasChatInput) {
+                    el.click();
+                    return txt;
                 }
-                return false;
-            }""",
-            list(btn_texts),
-        )
-        if not has_candidate:
-            return
-    except Exception:
-        pass
-    for label in btn_texts:
+            }
+        }
+        return '';
+    }"""
+    for _ in range(3):
         try:
-            btn = page.get_by_role("button", name=label).first
-            if btn.count() > 0 and btn.is_visible(timeout=150):
-                btn.click()
-                time.sleep(0.2)
+            clicked = page.evaluate(
+                js_click_intro,
+                {"strongLabels": list(strong_labels), "dialogLabels": list(dialog_only_labels)},
+            )
+            if not clicked:
+                break
+            time.sleep(0.25)
         except Exception:
-            pass
+            break
 
 
 def _generate_via_fixed_ai_window_impl(
@@ -1152,8 +2341,220 @@ def _generate_via_fixed_ai_window_impl(
     if not ensure_fixed_ai_chrome_window(app_dir=app_dir, port=port, initial_url=target_url, logger=logger):
         raise RuntimeError("AI専用固定Chromeウィンドウに接続できませんでした。")
 
-    combined_prompt = f"{sys_prompt}\n\n{user_prompt}"
+    combined_prompt = f"{sys_prompt}\n\n{user_prompt}" if str(sys_prompt or "").strip() else user_prompt
     prompt_anchor = _build_prompt_anchor(combined_prompt)
+    stop_flag_path = os.path.join(app_dir or get_app_dir(), "stop_bot.flag")
+
+    input_selectors = [
+        'textarea[name="user-prompt"]:not([disabled])',
+        'textarea[id="prompt-textarea"]:not([disabled])',
+        'div[id="prompt-textarea"][contenteditable="true"]',
+        'textarea[aria-label*="chat" i]:not([disabled])',
+        'textarea[aria-label*="prompt" i]:not([disabled])',
+        'textarea[placeholder*="Duck.ai" i]:not([disabled])',
+        'textarea[placeholder*="Ask" i]:not([disabled])',
+        'textarea[placeholder*="聞い" i]:not([disabled])',
+        'textarea[placeholder*="質問" i]:not([disabled])',
+        'textarea[placeholder*="メッセージ" i]:not([disabled])',
+        'textarea[placeholder]:not([disabled]):not([name="q"]):not([name="searchbox_input"]):not([type="search"])',
+        'div[contenteditable="true"][role="textbox"]',
+        'rich-textarea div[contenteditable="true"]',
+        'textarea:not([disabled]):not([name="q"]):not([name="searchbox_input"]):not([type="search"])',
+        'div[contenteditable="true"]',
+        'form input[type="text"]:not([disabled]):not([name="q"]):not([name="searchbox_input"])',
+    ]
+
+    def _find_visible_input(page_obj):
+        js_find = """(sels) => {
+            for (let i = 0; i < sels.length; i++) {
+                const els = document.querySelectorAll(sels[i]);
+                for (const el of els) {
+                    if (el.closest && el.closest('[role="search"]')) continue;
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width >= 60 && r.height >= 16) return i;
+                }
+            }
+            return -1;
+        }"""
+        for frame in [page_obj.main_frame] + [fr for fr in page_obj.frames if fr != page_obj.main_frame]:
+            try:
+                matched_idx = frame.evaluate(js_find, input_selectors)
+                if matched_idx is not None and matched_idx >= 0:
+                    loc = frame.locator(input_selectors[matched_idx]).first
+                    if loc.count() > 0:
+                        return loc
+            except Exception:
+                pass
+        return None
+
+    def _try_click_new_chat(page_obj) -> bool:
+        js_new_chat = """() => {
+            const sels = [
+                'button[aria-label*="New chat" i]',
+                'button[aria-label*="New" i]',
+                'button[aria-label*="新しいチャット"]',
+                'button[title*="New" i]',
+                'button[title*="新しい"]',
+                '[data-testid*="new-chat" i]',
+                'a[aria-label*="New" i]',
+            ];
+            for (const s of sels) {
+                const els = document.querySelectorAll(s);
+                for (const el of els) {
+                    if (el.disabled) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) {
+                        el.click();
+                        return true;
+                    }
+                }
+            }
+            for (const b of document.querySelectorAll('button, a, [role="button"]')) {
+                const t = (b.innerText || '').trim().toLowerCase();
+                if (t === 'new chat' || t === '新しいチャット' || t === 'clear chat' || t === 'チャットを消去') {
+                    const r = b.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) {
+                        b.click();
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }"""
+        try:
+            return bool(page_obj.evaluate(js_new_chat))
+        except Exception:
+            return False
+
+    def _fill_and_submit(page_obj, input_loc) -> None:
+        try:
+            input_loc.click(timeout=3000)
+        except Exception:
+            pass
+        time.sleep(0.08)
+
+        filled_ok = False
+        try:
+            input_loc.fill(combined_prompt, timeout=5000)
+            filled_ok = True
+        except Exception:
+            pass
+
+        # React controlled textarea / contenteditable に値が確実に入ったか検証・強制反映
+        try:
+            cur_len = input_loc.evaluate(
+                """(el) => {
+                    if ('value' in el) return (el.value || '').length;
+                    return (el.innerText || el.textContent || '').length;
+                }"""
+            )
+            if not cur_len or cur_len < min(20, len(combined_prompt)):
+                input_loc.evaluate(
+                    """(el, text) => {
+                        el.focus();
+                        if ('value' in el) {
+                            const proto = el.tagName === 'TEXTAREA'
+                                ? window.HTMLTextAreaElement.prototype
+                                : window.HTMLInputElement.prototype;
+                            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                            if (desc && desc.set) desc.set.call(el, text);
+                            else el.value = text;
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                            el.dispatchEvent(new Event('change', { bubbles: true }));
+                        } else {
+                            el.textContent = text;
+                            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }));
+                        }
+                    }""",
+                    combined_prompt,
+                )
+                filled_ok = True
+        except Exception:
+            if not filled_ok:
+                page_obj.keyboard.insert_text(combined_prompt)
+
+        time.sleep(0.15)
+
+        def _click_send_btn() -> bool:
+            js_click_send = """(el) => {
+                const container = el ? (el.closest('form') || el.parentElement?.parentElement || document) : document;
+                const btns = Array.from(container.querySelectorAll('button, [role="button"]'));
+                const isEnabledVis = (b) => {
+                    if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+                    const st = window.getComputedStyle(b);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+                    const r = b.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const scoreBtn = (b) => {
+                    const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                    const title = (b.getAttribute('title') || '').toLowerCase();
+                    const tid = (b.getAttribute('data-testid') || '').toLowerCase();
+                    const typ = (b.getAttribute('type') || '').toLowerCase();
+                    const txt = (b.innerText || '').trim().toLowerCase();
+                    if (aria.includes('attach') || aria.includes('upload') || aria.includes('mic') || aria.includes('voice') || aria.includes('model') || aria.includes('添付') || aria.includes('音声')) return -1;
+                    if (tid.includes('send') || aria.includes('send') || aria.includes('送信') || title.includes('send') || title.includes('送信')) return 10;
+                    if (txt === '送信' || txt === 'send') return 9;
+                    if (typ === 'submit') return 8;
+                    if (b.querySelector('svg')) return 3;
+                    return 0;
+                };
+                let best = null;
+                let bestScore = 0;
+                for (const b of btns) {
+                    if (!isEnabledVis(b)) continue;
+                    const sc = scoreBtn(b);
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        best = b;
+                    }
+                }
+                if (best) {
+                    best.click();
+                    return true;
+                }
+                return false;
+            }"""
+            for _ in range(10):
+                try:
+                    if input_loc.evaluate(js_click_send):
+                        return True
+                except Exception:
+                    pass
+                time.sleep(0.1)
+            return False
+
+        sent = _click_send_btn()
+        if not sent:
+            try:
+                input_loc.press("Enter")
+                sent = True
+            except Exception:
+                page_obj.keyboard.press("Enter")
+
+        # 送信が本当に受理されたか確認（入力欄がクリアされない場合は再送信）
+        for chk_idx in range(6):
+            time.sleep(0.25)
+            try:
+                still_has_text = input_loc.evaluate(
+                    """(el) => {
+                        const v = ('value' in el) ? (el.value || '') : (el.innerText || el.textContent || '');
+                        return v.trim().length >= 20;
+                    }"""
+                )
+            except Exception:
+                still_has_text = False
+            if not still_has_text:
+                break
+            if chk_idx in (2, 4):
+                if not _click_send_btn():
+                    try:
+                        input_loc.press("Control+Enter" if chk_idx == 4 else "Enter")
+                    except Exception:
+                        page_obj.keyboard.press("Enter")
+
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
         try:
@@ -1182,177 +2583,222 @@ def _generate_via_fixed_ai_window_impl(
                 return cleaned
 
             host_kw = target_url.split("//")[-1].split("/")[0].lower()
-            page = None
-            for pg in context.pages:
-                try:
-                    if host_kw and host_kw in (pg.url or "").lower():
-                        page = pg
-                        break
-                except Exception:
-                    pass
-            if page is None:
-                page = context.new_page()
-            else:
-                page.bring_to_front()
-            page.goto(target_url, wait_until="domcontentloaded", timeout=35000)
+            max_web_attempts = 2 if engine in ("duckai", "talkai", "deepai") else 1
 
-            input_selectors = [
-                'textarea[id="prompt-textarea"]',
-                'div[id="prompt-textarea"][contenteditable="true"]',
-                'textarea[name="searchbox_input"]',
-                'textarea[placeholder]:not([disabled])',
-                'div[contenteditable="true"][role="textbox"]',
-                'rich-textarea div[contenteditable="true"]',
-                'textarea:not([disabled])',
-                'div[contenteditable="true"]',
-                'form input[type="text"]:not([disabled])',
-            ]
-
-            def _find_visible_input():
-                js_find = """(sels) => {
-                    for (let i = 0; i < sels.length; i++) {
-                        const els = document.querySelectorAll(sels[i]);
-                        for (const el of els) {
-                            const st = window.getComputedStyle(el);
-                            if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
-                            const r = el.getBoundingClientRect();
-                            if (r.width > 0 && r.height > 0) return i;
-                        }
-                    }
-                    return -1;
-                }"""
-                for frame in [page.main_frame] + [fr for fr in page.frames if fr != page.main_frame]:
-                    try:
-                        matched_idx = frame.evaluate(js_find, input_selectors)
-                        if matched_idx is not None and matched_idx >= 0:
-                            loc = frame.locator(input_selectors[matched_idx]).first
-                            if loc.count() > 0:
-                                return loc
-                    except Exception:
-                        pass
-                return None
-
-            _dismiss_nologin_intro_dialogs(page)
-            input_loc = None
-            ready_deadline = time.time() + 8.0
-            dismissed_retry = False
-            while time.time() < ready_deadline:
-                input_loc = _find_visible_input()
-                if input_loc is not None:
-                    break
-                if not dismissed_retry and time.time() + 6.5 < ready_deadline:
-                    _dismiss_nologin_intro_dialogs(page)
-                    dismissed_retry = True
-                time.sleep(0.15)
-
-            if input_loc is None:
-                raise RuntimeError(f"AI専用ウィンドウ上の入力欄が見つかりません ({target_url})。")
-
-            try:
-                before_body = page.evaluate("() => (document.querySelector('main') || document.body).innerText || ''") or ""
-            except Exception:
-                before_body = ""
-            before_probe = _probe_web_ai_state(
-                page, before_body=before_body, sent_prompt=combined_prompt, prompt_anchor=prompt_anchor
-            )
-            before_text = before_probe.get("text", "")
-            before_action_cnt = int(before_probe.get("footer_action_count") or 0)
-
-            input_loc.click()
-            time.sleep(0.08)
-            try:
-                input_loc.fill(combined_prompt)
-            except Exception:
-                page.keyboard.insert_text(combined_prompt)
-            time.sleep(0.12)
-
-            sent = False
-            for send_sel in (
-                'button[data-testid="send-button"]',
-                'button[aria-label*="Send" i]',
-                'button[aria-label*="送信"]',
-                'button[type="submit"]',
-                'button:has-text("送信")',
-                'button:has-text("Send")',
-            ):
-                btn = page.locator(send_sel).first
-                try:
-                    if btn.count() > 0 and btn.is_visible(timeout=200) and btn.is_enabled():
-                        btn.click()
-                        sent = True
-                        break
-                except Exception:
-                    pass
-            if not sent:
-                page.keyboard.press("Enter")
-
-            stop_flag_path = os.path.join(app_dir or get_app_dir(), "stop_bot.flag")
-            deadline = time.time() + 90
-            stable_text = ""
-            last_seen = ""
-            last_change_ts = time.time()
-            while time.time() < deadline:
+            last_err: Exception | None = None
+            for web_try in range(max_web_attempts):
                 if os.path.exists(stop_flag_path):
                     raise RuntimeError("停止指示によりAI生成を中断しました。")
-                time.sleep(0.25)
-                probe = _probe_web_ai_state(
-                    page,
-                    before_body=before_body,
-                    sent_prompt=combined_prompt,
-                    prompt_anchor=prompt_anchor,
-                )
-                cur = probe.get("text", "")
-                if cur and cur != before_text and not _is_loading_status_line(cur):
-                    generating = bool(probe.get("generating"))
-                    action_cnt = int(probe.get("footer_action_count") or 0)
-                    if cur != last_seen:
-                        last_seen = cur
-                        last_change_ts = time.time()
-                    elif generating:
-                        last_change_ts = time.time()
-                    else:
-                        unchanged_sec = time.time() - last_change_ts
-                        has_end_punct = cur[-1] in "。！？.!?\n」』）)"
-                        looks_complete = (len(cur) >= 20) and has_end_punct
-                        ready_candidate = False
-                        # 完了ツールバー出現済みかつ明らかな途中切れでなければ0.45s安定で確認へ
-                        if action_cnt > before_action_cnt and (len(cur) >= 16 or has_end_punct) and unchanged_sec >= 0.45:
-                            ready_candidate = True
-                        else:
-                            # 長文・複数段落の合間のポーズで途中コピーしないよう十分待ってから確認する
-                            min_wait = 2.5 if looks_complete else 5.0
-                            if unchanged_sec >= min_wait:
-                                ready_candidate = True
 
-                        if ready_candidate:
-                            time.sleep(0.25)
-                            confirm = _probe_web_ai_state(
-                                page,
-                                before_body=before_body,
-                                sent_prompt=combined_prompt,
-                                prompt_anchor=prompt_anchor,
-                            )
-                            c_txt = confirm.get("text", "")
-                            c_gen = bool(confirm.get("generating"))
-                            if not c_gen and c_txt == cur:
-                                stable_text = c_txt
-                                break
-                            if c_txt and c_txt != cur:
-                                last_seen = c_txt
-                            last_change_ts = time.time()
+                page = None
+                for pg in context.pages:
+                    try:
+                        if host_kw and host_kw in (pg.url or "").lower():
+                            page = pg
+                            break
+                    except Exception:
+                        pass
+
+                reused_existing = False
+                if page is None:
+                    page = context.new_page()
+                elif web_try > 0:
+                    # リトライ時は古いページを閉じて新規タブでクリーンに開き直す
+                    old_page = page
+                    page = context.new_page()
+                    try:
+                        old_page.close()
+                    except Exception:
+                        pass
                 else:
-                    last_change_ts = time.time()
-            if not stable_text and last_seen and last_seen != before_text:
-                stable_text = last_seen
+                    reused_existing = True
+                    try:
+                        page.bring_to_front()
+                    except Exception:
+                        pass
 
-            cleaned = clean_generated_post(stable_text)
-            if not cleaned:
-                if logger:
-                    logger.warning(f"⚠️ [AI窓抽出空] {engine}: stable={len(stable_text)}, last_seen={len(last_seen)}, before={len(before_text)}")
-                raise RuntimeError(f"AI専用ウィンドウ ({engine}) から回答を取得できませんでした。")
-            if logger:
-                logger.info(f"📥 [AI窓抽出] {engine}: {len(cleaned)}文字 -> {cleaned[:60]}...")
-            return cleaned
+                try:
+                    if reused_existing:
+                        _dismiss_nologin_intro_dialogs(page)
+                        # すでに会話中またはエラー画面なら New Chat か再遷移でリセットする
+                        has_old_content = False
+                        try:
+                            has_old_content = bool(page.evaluate(
+                                "() => ((document.querySelector('main') || document.body).innerText || '').length > 400"
+                            ))
+                        except Exception:
+                            has_old_content = True
+                        if has_old_content:
+                            clicked_nc = _try_click_new_chat(page)
+                            if clicked_nc:
+                                time.sleep(0.55)
+                                try:
+                                    still_old = bool(page.evaluate(
+                                        "() => ((document.querySelector('main') || document.body).innerText || '').length > 400"
+                                    ))
+                                except Exception:
+                                    still_old = True
+                                if still_old or _find_visible_input(page) is None:
+                                    page.goto(target_url, wait_until="domcontentloaded", timeout=35000)
+                            else:
+                                page.goto(target_url, wait_until="domcontentloaded", timeout=35000)
+                        elif _find_visible_input(page) is None:
+                            page.goto(target_url, wait_until="domcontentloaded", timeout=35000)
+                    else:
+                        page.goto(target_url, wait_until="domcontentloaded", timeout=35000)
+
+                    _dismiss_nologin_intro_dialogs(page)
+                    input_loc = None
+                    ready_deadline = time.time() + 10.0
+                    dismissed_retry = False
+                    while time.time() < ready_deadline:
+                        if os.path.exists(stop_flag_path):
+                            raise RuntimeError("停止指示によりAI生成を中断しました。")
+                        input_loc = _find_visible_input(page)
+                        if input_loc is not None:
+                            break
+                        if not dismissed_retry and time.time() + 8.0 < ready_deadline:
+                            _dismiss_nologin_intro_dialogs(page)
+                            dismissed_retry = True
+                        time.sleep(0.15)
+
+                    if input_loc is None:
+                        raise RuntimeError(f"AI専用ウィンドウ上の入力欄が見つかりません ({target_url})。")
+
+                    try:
+                        before_body = page.evaluate("() => (document.querySelector('main') || document.body).innerText || ''") or ""
+                    except Exception:
+                        before_body = ""
+                    before_probe = _probe_web_ai_state(
+                        page, before_body=before_body, sent_prompt=combined_prompt, prompt_anchor=prompt_anchor
+                    )
+                    before_text = before_probe.get("text", "")
+                    before_action_cnt = int(before_probe.get("footer_action_count") or 0)
+
+                    _fill_and_submit(page, input_loc)
+
+                    send_ts = time.time()
+                    deadline = send_ts + 120
+                    no_output_abort_sec = 22.0 if web_try == 0 and max_web_attempts > 1 else 36.0
+                    saw_busy_or_search = False
+                    last_probe_generating = False
+                    stable_text = ""
+                    last_seen = ""
+                    last_change_ts = send_ts
+                    while time.time() < deadline:
+                        if os.path.exists(stop_flag_path):
+                            raise RuntimeError("停止指示によりAI生成を中断しました。")
+                        time.sleep(0.3)
+                        probe = _probe_web_ai_state(
+                            page,
+                            before_body=before_body,
+                            sent_prompt=combined_prompt,
+                            prompt_anchor=prompt_anchor,
+                        )
+                        err_banner = probe.get("error_banner", "")
+                        cur = probe.get("text", "")
+                        searching = bool(probe.get("searching"))
+                        generating = bool(probe.get("generating")) or searching
+                        last_probe_generating = generating
+                        if generating or searching:
+                            saw_busy_or_search = True
+
+                        if err_banner and not cur and not generating:
+                            raise RuntimeError(f"Web AIエラー検知: {err_banner}")
+
+                        # Web検索中や思考中のメッセージのみ表示されている場合は、出力完了前として待機継続
+                        is_partial_status = (
+                            not cur
+                            or cur == before_text
+                            or _is_loading_status_line(cur)
+                            or is_search_or_loading_output(cur)
+                        )
+                        if not is_partial_status:
+                            cur_chk = clean_generated_post(cur)
+                            if not cur_chk or is_search_or_loading_output(cur_chk):
+                                is_partial_status = True
+                            elif is_ai_refusal_response(cur_chk):
+                                if logger:
+                                    logger.warning(f"🚫 [AI生成拒否即検知] {engine}: {cur_chk[:80]}")
+                                raise AIRefusalError(f"{engine} が生成を拒否しました（ポリシー制限）: {cur_chk[:80]}")
+
+                        if not is_partial_status:
+                            action_cnt = int(probe.get("footer_action_count") or 0)
+                            if cur != last_seen:
+                                last_seen = cur
+                                last_change_ts = time.time()
+                            elif generating or searching:
+                                last_change_ts = time.time()
+                            else:
+                                unchanged_sec = time.time() - last_change_ts
+                                has_end_punct = cur[-1] in "。！？.!?\n」』）)"
+                                looks_complete = (len(cur) >= 20) and has_end_punct
+                                ready_candidate = False
+                                if action_cnt > before_action_cnt and (len(cur) >= 16 or has_end_punct) and unchanged_sec >= 1.0:
+                                    ready_candidate = True
+                                else:
+                                    min_wait = 3.5 if looks_complete else 6.0
+                                    if unchanged_sec >= min_wait:
+                                        ready_candidate = True
+
+                                if ready_candidate:
+                                    time.sleep(0.55)
+                                    confirm = _probe_web_ai_state(
+                                        page,
+                                        before_body=before_body,
+                                        sent_prompt=combined_prompt,
+                                        prompt_anchor=prompt_anchor,
+                                    )
+                                    c_txt = confirm.get("text", "")
+                                    c_search = bool(confirm.get("searching"))
+                                    c_gen = bool(confirm.get("generating")) or c_search
+                                    c_chk = clean_generated_post(c_txt) if c_txt else ""
+                                    if c_chk and is_ai_refusal_response(c_chk):
+                                        if logger:
+                                            logger.warning(f"🚫 [AI生成拒否即検知] {engine}: {c_chk[:80]}")
+                                        raise AIRefusalError(f"{engine} が生成を拒否しました（ポリシー制限）: {c_chk[:80]}")
+                                    if not c_gen and c_txt == cur and c_chk and not is_search_or_loading_output(c_chk):
+                                        stable_text = c_txt
+                                        break
+                                    if c_txt and c_txt != cur and not is_search_or_loading_output(c_txt):
+                                        last_seen = c_txt
+                                    last_change_ts = time.time()
+                        else:
+                            last_change_ts = time.time()
+                            if not generating and not searching and not saw_busy_or_search and (time.time() - send_ts) >= no_output_abort_sec:
+                                raise RuntimeError(f"AI専用ウィンドウ ({engine}) から応答開始がありませんでした。")
+
+                    if not stable_text:
+                        if last_probe_generating:
+                            raise RuntimeError(f"AI専用ウィンドウ ({engine}) がWeb検索・生成中のままタイムアウトしました。")
+                        if last_seen and last_seen != before_text and not is_search_or_loading_output(last_seen):
+                            stable_text = last_seen
+
+                    cleaned = clean_generated_post(stable_text)
+                    if not cleaned or _contains_prompt_leak(cleaned) or is_search_or_loading_output(cleaned):
+                        if logger:
+                            logger.warning(f"⚠️ [AI窓抽出未完了/空] {engine}: stable={len(stable_text)}, last_seen={len(last_seen)}, before={len(before_text)}")
+                        raise RuntimeError(f"AI専用ウィンドウ ({engine}) の回答出力を確認できませんでした（検索中または未完了）。")
+                    if is_ai_refusal_response(cleaned):
+                        if logger:
+                            logger.warning(f"🚫 [AI生成拒否検知] {engine}: {cleaned[:80]}")
+                        raise AIRefusalError(f"{engine} が生成を拒否しました（ポリシー制限）: {cleaned[:80]}")
+                    if logger:
+                        logger.info(f"📥 [AI窓抽出] {engine}: {len(cleaned)}文字 -> {cleaned[:60]}...")
+                    return cleaned
+                except Exception as exc:
+                    last_err = exc
+                    if isinstance(exc, AIRefusalError) or os.path.exists(stop_flag_path):
+                        raise
+                    if web_try + 1 < max_web_attempts:
+                        if logger:
+                            logger.info(f"🔄 [{engine}] 新しいタブで1回再試行します ({exc})")
+                        continue
+                    raise
+
+            if last_err:
+                raise last_err
+            raise RuntimeError(f"AI専用ウィンドウ ({engine}) から回答を取得できませんでした。")
         finally:
             try:
                 browser.close()
@@ -1742,6 +3188,9 @@ def generate_ai_post(
     clean_id: str = "",
     app_dir: str | None = None,
     logger=None,
+    selected_hashtag: str | None = None,
+    sheet_name: str = "",
+    selected_theme_item: str | None = None,
 ) -> tuple[str, str]:
     """
     設定されたAIエンジン（複数カンマ指定対応） + モデル + APIキー/URL + フォールバック候補を使って
@@ -1756,10 +3205,35 @@ def generate_ai_post(
     api_key_or_url_raw = str(ai_settings.get("ai_api_or_url") or "").strip()
     memo = str(ai_settings.get("memo") or "").strip()
 
+    resolved_tag = ""
+    if selected_hashtag is not None:
+        parsed = parse_ai_hashtags(selected_hashtag)
+        resolved_tag = parsed[0] if parsed else ""
+    else:
+        raw_tags = str(ai_settings.get("ai_hashtags") or "").strip()
+        if raw_tags:
+            sk = f"{clean_id or 'default'}::{sheet_name or 'AIポスト'}"
+            resolved_tag, _, _, _ = get_next_ai_hashtag(raw_tags, state_key=sk, app_dir=app_dir, advance=False)
+
+    resolved_theme_item = str(selected_theme_item or "").strip()
+    if selected_theme_item is None and not is_explicit_theme_row(prompt_instruction):
+        theme_box_raw = str(ai_settings.get("ai_post_theme") or "").strip()
+        cond_box_raw = str(ai_settings.get("ai_post_conditions") or "").strip()
+        box_src = theme_box_raw if extract_theme_candidates(theme_box_raw) else (
+            cond_box_raw if extract_theme_candidates(cond_box_raw) else ""
+        )
+        if box_src:
+            sk_t = f"{clean_id or 'default'}::{sheet_name or 'AIポスト'}"
+            resolved_theme_item, _, _, _ = get_next_ai_theme_from_box(
+                box_src, state_key=sk_t, app_dir=app_dir, advance=False
+            )
+
     sys_prompt, user_prompt = build_tweet_generation_prompts(
         prompt_instruction=prompt_instruction,
         ai_settings=ai_settings,
         memo=memo,
+        selected_hashtag=resolved_tag,
+        selected_theme_item=resolved_theme_item,
     )
 
     attempts = _build_attempt_plan(
@@ -1772,17 +3246,27 @@ def generate_ai_post(
 
     stop_flag_path = os.path.join(app_dir or get_app_dir(), "stop_bot.flag")
     errors = []
-    for idx, (eng, mdl, api_item) in enumerate(attempts):
+    attempt_idx = 0
+    remaining = list(attempts)
+    while remaining:
+        eng, mdl, api_item = remaining.pop(0)
         if os.path.exists(stop_flag_path):
             raise RuntimeError("停止指示によりAI生成を中断しました。")
         try:
             if logger:
-                tag = "メイン" if idx == 0 else f"自動フォールバック#{idx}"
+                tag = "メイン" if attempt_idx == 0 else f"自動フォールバック#{attempt_idx}"
                 logger.info(f"🤖 [AI生成/{tag}] エンジン={eng} / モデル={mdl or '既定自動'} / AI専用窓={'ON' if use_ai_window else 'OFF'}")
+            attempt_idx += 1
             txt = _call_single_engine(
                 eng, mdl, api_item, use_ai_window, sys_prompt, user_prompt, app_dir=app_dir, logger=logger
             )
             if txt:
+                if is_search_or_loading_output(txt):
+                    raise RuntimeError(f"{eng} がWeb検索・生成中の状態のため出力完了を確認できませんでした: {txt[:60]}")
+                if is_ai_refusal_response(txt):
+                    raise AIRefusalError(f"{eng} が生成を拒否しました（ポリシー制限）: {txt[:80]}")
+                if resolved_tag:
+                    txt = apply_hashtag_to_post(txt, resolved_tag)
                 if clean_id:
                     save_ai_history_entry(clean_id, txt, eng, app_dir=app_dir)
                 return txt, eng
@@ -1791,6 +3275,12 @@ def generate_ai_post(
                 raise RuntimeError("停止指示によりAI生成を中断しました。") from e
             err_msg = f"{eng}: {e}"
             errors.append(err_msg)
+            if isinstance(e, AIRefusalError):
+                # ポリシー拒否時は残り候補の無制限系エンジン（venice 等）を優先実行する
+                uncensored_pref = ("venice", "openrouter", "ollama", "lmstudio")
+                front = [it for it in remaining if it[0] in uncensored_pref]
+                rest = [it for it in remaining if it[0] not in uncensored_pref]
+                remaining = front + rest
             if logger:
                 logger.warning(f"⚠️ AI生成失敗 ({err_msg}) -> 次のAI候補へ自動切替します")
 

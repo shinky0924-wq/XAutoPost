@@ -15,6 +15,7 @@ Excelファイル テーマ別レイアウト移行＆見やすいカラーリ�
 """
 
 import os
+import re
 import glob
 import unicodedata
 import openpyxl
@@ -30,15 +31,16 @@ DEFAULT_MEMO = (
 )
 TWEET_HEADERS = ["No", "ツイート文章", "投稿時間", "画像パス", "ステータス", "投稿日時"]
 
-AI_BASIC_HEADERS = ["実行時間", "曜日", "ポスト間隔", "有効/無効", "メモ"]
+AI_BASIC_HEADERS = ["実行時間", "曜日", "ポスト間隔", "投稿モード", "有効/無効", "メモ"]
 AI_ENGINE_HEADERS = [
     "AIエンジン",
     "AIモデル名(空欄=既定モデル自動)",
     "AIフォールバック候補(空欄=自動切替/off=切替なし)",
     "AI専用ウィンドウ連携(1=ON/0=OFF)",
     "AI APIキー / 接続URL",
+    "ハッシュタグ(半角#出力 / ,複数時は順番)",
 ]
-AI_PROMPT_HEADERS = ["No", "AIプロンプト / 個別テーマ指示（空欄時は上の【プロンプト】を使用）", "投稿時間", "画像パス", "有効/無効", "最終生成日時"]
+AI_PROMPT_HEADERS = ["No", "AIプロンプト / 個別テーマ指示（空欄時は上の作成手順を使用）", "投稿時間", "画像パス", "有効/無効", "最終生成日時"]
 DEFAULT_AI_MEMO = "例: フレンドリーで共感されやすい口調・絵文字1〜2個・ハッシュタグは1個まで（カンマ区切りでエンジン・モデル・API複数指定＆失敗時自動切替に対応）"
 AI_ENGINE_LIST_GUIDE = (
     "【ログイン不要(優先): duckai / talkai / deepai / venice】｜【API・要ログイン(14種): groq / gemini / "
@@ -46,76 +48,113 @@ AI_ENGINE_LIST_GUIDE = (
     "【カンマ(,)複数指定・自動切替】例) エンジン: duckai, talkai, deepai ／ 失敗時はログイン不要サイト優先で自動切替"
 )
 
+LEGACY_DEFAULT_EXAMPLES = (
+    "例1: 朝のたった5分で今日やることを3つだけ書き出すようにしたら、1日の焦りが驚くほど減りました。全部完璧にやろうとしない方が案外うまくいきますよね✨\n"
+    "例2: 「あとでやろう」はだいたい忘れるので、2分で終わることはその場で片付けるようにしています。小さなストレスが溜まらなくておすすめです。"
+)
+LEGACY_DEFAULT_OUTPUT_RULES = (
+    "※出力は投稿するメッセージ本文のみ（140文字以内）で返してください。挨拶や前置き（例：「了解しました」「投稿案:」）や引用符などの余計な注釈は一切含めないでください。",
+    "※出力は投稿するメッセージ本文のみ（140文字以内・URLや出典リンクは含めない）で返してください。挨拶や前置き（例：「了解しました」「投稿案:」）や引用符などの余計な注釈は一切含めないでください。",
+)
+
 AI_PROMPT_PROFILE_DEFS = [
+    {
+        "key": "ai_intro",
+        "label": "導入文",
+        "color": "F1F5F9",
+        "default": "",
+        "desc": "AIへ渡すプロンプトの先頭部分（導入文・固定プロンプト）を設定します（空欄の場合はAIへ送信されません）",
+    },
+    {
+        "key": "ai_role",
+        "label": "あなたの役割",
+        "color": "EDE9FE",
+        "default": "",
+        "desc": "AIにどのような立場で投稿を作成させるかを設定します（空欄で省略可）",
+    },
     {
         "key": "ai_persona",
         "label": "キャラ設定",
-        "color": "EDE9FE",
+        "color": "E0E7FF",
         "default": "あなたはX(Twitter)で役立つ発信をする親しみやすく魅力的なユーザーです。",
-        "desc": "年齢層・立場・発信ジャンル・役割など、発信者の人物像を設定します（空欄で省略可）",
-    },
-    {
-        "key": "ai_usp",
-        "label": "自店の強み・アピールポイント（USP）",
-        "color": "CCFBF1",
-        "default": "",
-        "desc": "他店・他アカウントにはない強み、実績、こだわり、選ばれる理由を記述します（例: 当日予約OK／歴15年／初心者特化・空欄で省略可）",
+        "desc": "アカウントの人物像・性格・立場を設定します（空欄で省略可）",
     },
     {
         "key": "ai_target_audience",
         "label": "ターゲット層",
         "color": "E0F2FE",
         "default": "日々の暮らしや仕事を少し良くしたいと思っている20〜40代のユーザー。小さな悩みや気づきに共感しやすい層。",
-        "desc": "「誰に届けるか」の指定です。発信側の「キャラ設定」とは別に、読者の属性・悩み・興味関心をAIに伝えます（空欄で省略可）",
+        "desc": "誰に向けて発信するのか（属性・悩み・読者心理など）を設定します（空欄で省略可）",
+    },
+    {
+        "key": "ai_post_purpose",
+        "label": "ポストの目的",
+        "color": "ECFCCB",
+        "default": "",
+        "desc": "発信によって何を達成したいのか（認知・信頼・保存・共感など）を指定します（空欄で省略可）",
+    },
+    {
+        "key": "ai_knowledge",
+        "label": "アカウント知識DB",
+        "color": "CCFBF1",
+        "default": "",
+        "desc": "投稿作成に使用する専門知識・店舗情報・自店の強み(USP)などを記述します（空欄で省略可）",
     },
     {
         "key": "ai_post_theme",
         "label": "投稿テーマ（切り口）",
-        "color": "E0E7FF",
+        "color": "F0FDF4",
         "default": "",
-        "desc": "投稿全体の軸や切り口を指定します（例: お悩み解決／よくある失敗と対策／豆知識／サービス活用法・空欄で省略可）",
-    },
-    {
-        "key": "ai_main_prompt",
-        "label": "プロンプト",
-        "color": "EFF6FF",
-        "default": "ターゲット層の悩みや関心に寄り添った、思わず共感や保存をしたくなる自然な日本語のXポストを作成してください。ハッシュタグや絵文字の多用は控えてください。",
-        "desc": "内容の作り方・文字数目安など具体的な作成指示を記述してください（改行を保持したままAIへ送信されます）",
+        "desc": "どのような話題を、どんな視点で発信するか（A〜H一覧貼り付け時は「1クリック交互展開」元になり、実行時は順番に選ばれた1件のみ送信）",
     },
     {
         "key": "ai_post_goal",
         "label": "具体的なCTA（行動喚起）",
-        "color": "ECFCCB",
+        "color": "FEF9C3",
         "default": "読者の共感や納得を引き出し、いいね・保存・プロフィール閲覧・固定ポストの確認やリプライなど次の行動へ自然につなげること。",
-        "desc": "投稿を読んだ後に読者に取ってほしい具体的な行動を指定します（例: プロフリンクから予約／保存して見返す／リプで感想を送る 等・空欄で省略可）",
+        "desc": "読者にどのような行動を促すか（いいね・保存・プロフ閲覧など）を指定します（空欄で省略可）",
     },
     {
         "key": "ai_tone_rules",
         "label": "口調・文体ルール",
         "color": "FEF3C7",
         "default": "一人称は使わず自然なです・ます調で、親しみやすく柔らかい文体にしてください。絵文字は文末に0〜1個まで、感嘆符（！）の連続は控えてください。",
-        "desc": "一人称・敬語/タメ口・絵文字や記号の癖など、文章のトーンと口調を指定します（空欄で省略可）",
+        "desc": "言葉遣い・文章の長さ・絵文字など、文章のトーンと文体ルールを指定します（空欄で省略可）",
     },
     {
-        "key": "ai_examples",
-        "label": "お手本サンプル",
+        "key": "ai_post_conditions",
+        "label": "今回のポスト条件・依頼内容",
+        "color": "F3E8FF",
+        "default": "",
+        "desc": "今回作成するポストのテーマや条件を記述します（下段の交互行から選ばれた切り口・トピックも自動でここに反映されます・空欄で省略可）",
+    },
+    {
+        "key": "ai_main_prompt",
+        "label": "ポスト作成指示",
+        "color": "EFF6FF",
+        "default": "ターゲット層の悩みや関心に寄り添った、思わず共感や保存をしたくなる自然な日本語のXポストを作成してください。ハッシュタグや絵文字の多用は控えてください。",
+        "desc": "投稿文を作成する際の具体的な手順・構成を記述してください（改行を保持したままAIへ送信されます）",
+    },
+    {
+        "key": "ai_creation_policy",
+        "label": "作成方針（自動選定）",
         "color": "FCE7F3",
-        "default": "例1: 朝のたった5分で今日やることを3つだけ書き出すようにしたら、1日の焦りが驚くほど減りました。全部完璧にやろうとしない方が案外うまくいきますよね✨\n例2: 「あとでやろう」はだいたい忘れるので、2分で終わることはその場で片付けるようにしています。小さなストレスが溜まらなくておすすめです。",
-        "desc": "このアカウントらしい理想の投稿例を2〜3個記述してください。AIが口調・構成・距離感の参考にします（空欄で省略可）",
+        "default": "",
+        "desc": "テーマ・構成・切り口などの自動選択方針を記述します（空欄で省略可）",
     },
     {
         "key": "ai_ng_rules",
         "label": "NGルール",
         "color": "FEE2E2",
-        "default": "・「素晴らしいですね！」「応援しています！」などの定型的なお世辞やAIっぽい表現は禁止\n・宣伝・営業・勧誘・過度なハッシュタグ（#）は禁止",
-        "desc": "禁止ワード・AIっぽい定型句の禁止・避ける話題など、アカウント別のNGルールを記述してください（空欄で省略可）",
+        "default": "・「素晴らしいですね！」「応援しています！」などの定型的なお世辞やAIっぽい表現は禁止\n・宣伝・営業・勧誘・誇張・虚偽情報・過度なハッシュタグ（#）は禁止",
+        "desc": "禁止事項・誇張・虚偽情報・AIっぽい定型表現の禁止などを記述します（空欄で省略可）",
     },
     {
         "key": "ai_output_rules",
         "label": "出力ルール",
         "color": "ECFDF5",
-        "default": "※出力は投稿するメッセージ本文のみ（140文字以内）で返してください。挨拶や前置き（例：「了解しました」「投稿案:」）や引用符などの余計な注釈は一切含めないでください。",
-        "desc": "本文のみ出力・前置きや「」禁止・文字数上限などの最終整形ルールです（最後に配置することでAIの遵守率を高めます・空欄で省略可）",
+        "default": "※出力は投稿するメッセージ本文のみ（140文字以内・URLや出典リンクは含めない）で返してください。挨拶や前置き（例：「了解しました」「投稿案:」）や引用符などの余計な注釈は一切含めないでください。",
+        "desc": "文字数・投稿数・出力形式（URL禁止・本文のみ等）を指定します（空欄で省略可）",
     },
 ]
 
@@ -201,7 +240,7 @@ def _is_theme_settings_row(ws) -> bool:
 
 
 def _find_tweet_header_row(ws) -> int | None:
-    max_scan = min(28, max(ws.max_row, 1))
+    max_scan = min(35, max(ws.max_row, 1))
     header_names = (
         "ツイート文章",
         "ポスト文章",
@@ -230,6 +269,7 @@ def _read_ai_sheet_data(ws, fallback_settings: dict | None = None) -> tuple[dict
         "time_range": fb.get("time_range", "0:00-0:00"),
         "weekdays": fb.get("weekdays", "毎日"),
         "interval": fb.get("interval", "120~360分"),
+        "mode": fb.get("mode", "1: ランダム"),
         "active": fb.get("active", "有効"),
         "memo": DEFAULT_AI_MEMO,
         "ai_engine": "duckai",
@@ -237,6 +277,7 @@ def _read_ai_sheet_data(ws, fallback_settings: dict | None = None) -> tuple[dict
         "ai_fallback": "",
         "ai_window_link": "1",
         "ai_api_or_url": "",
+        "ai_hashtags": "",
     }
     for d in AI_PROMPT_PROFILE_DEFS:
         settings[d["key"]] = d["default"]
@@ -250,6 +291,14 @@ def _read_ai_sheet_data(ws, fallback_settings: dict | None = None) -> tuple[dict
             act = _norm(ws.cell(2, 4).value)
             memo = str(ws.cell(2, 5).value or "").strip()
         else:
+            md = _norm(ws.cell(2, 4).value)
+            if md:
+                if md.startswith("0") or ("上" in md and "ランダム" not in md):
+                    settings["mode"] = "0: 上から順"
+                elif md.startswith("1") or "ランダム" in md:
+                    settings["mode"] = "1: ランダム"
+                else:
+                    settings["mode"] = md
             act = _norm(ws.cell(2, 5).value)
             memo = str(ws.cell(2, 6).value or "").strip()
         if t_range:
@@ -276,21 +325,139 @@ def _read_ai_sheet_data(ws, fallback_settings: dict | None = None) -> tuple[dict
         elif raw_win:
             settings["ai_window_link"] = "1"
         settings["ai_api_or_url"] = str(ws.cell(4, 5).value or "").strip()
+        settings["ai_hashtags"] = str(ws.cell(4, 6).value or "").strip()
 
-    label_to_key = {_norm(d["label"]): d["key"] for d in AI_PROMPT_PROFILE_DEFS}
+    # 14項目および旧14/15項目・初期シートからの互換マッピング（番号衝突なし）
+    label_to_key: dict[str, str] = {}
+    for num_idx, d in enumerate(AI_PROMPT_PROFILE_DEFS):
+        norm_lbl = _norm(d["label"])
+        num_s = f"{num_idx:02d}"
+        label_to_key[norm_lbl] = d["key"]
+        label_to_key[f"# {norm_lbl}"] = d["key"]
+        label_to_key[f"{num_s}. {norm_lbl}"] = d["key"]
+        label_to_key[f"{num_s} {norm_lbl}"] = d["key"]
+
     label_to_key.update({
-        "投稿の目的": "ai_post_goal",
+        # 14項目の表記揺れ
+        "導入文": "ai_intro",
+        "固定プロンプト": "ai_intro",
+        "00. 導入文": "ai_intro",
+        "00 導入文": "ai_intro",
+        "あなたの役割": "ai_role",
+        "01. あなたの役割": "ai_role",
+        "01 あなたの役割": "ai_role",
+        "キャラ設定": "ai_persona",
+        "02. キャラ設定": "ai_persona",
+        "02 キャラ設定": "ai_persona",
+        "ターゲット層": "ai_target_audience",
+        "03. ターゲット層": "ai_target_audience",
+        "03 ターゲット層": "ai_target_audience",
+        "ポストの目的": "ai_post_purpose",
+        "04. ポストの目的": "ai_post_purpose",
+        "04 ポストの目的": "ai_post_purpose",
+        "アカウント知識DB": "ai_knowledge",
+        "アカウント知識db": "ai_knowledge",
+        "05. アカウント知識DB": "ai_knowledge",
+        "05 アカウント知識DB": "ai_knowledge",
+        "投稿テーマ(切り口)": "ai_post_theme",
+        "06. 投稿テーマ(切り口)": "ai_post_theme",
+        "06 投稿テーマ(切り口)": "ai_post_theme",
+        "具体的なCTA(行動喚起)": "ai_post_goal",
         "具体的なCTA": "ai_post_goal",
-        "自店の強み・アピールポイント": "ai_usp",
+        "07. 具体的なCTA(行動喚起)": "ai_post_goal",
+        "07 具体的なCTA(行動喚起)": "ai_post_goal",
+        "口調・文体ルール": "ai_tone_rules",
+        "08. 口調・文体ルール": "ai_tone_rules",
+        "08 口調・文体ルール": "ai_tone_rules",
+        "今回のポスト条件・依頼内容": "ai_post_conditions",
+        "09. 今回のポスト条件・依頼内容": "ai_post_conditions",
+        "09 今回のポスト条件・依頼内容": "ai_post_conditions",
+        "ポスト作成指示": "ai_main_prompt",
+        "10. ポスト作成指示": "ai_main_prompt",
+        "10 ポスト作成指示": "ai_main_prompt",
+        "作成方針(自動選定)": "ai_creation_policy",
+        "11. 作成方針(自動選定)": "ai_creation_policy",
+        "11 作成方針(自動選定)": "ai_creation_policy",
+        "NGルール": "ai_ng_rules",
+        "12. NGルール": "ai_ng_rules",
+        "12 NGルール": "ai_ng_rules",
+        # 旧14/15項目・初期シート互換
+        "01. アカウントの役割・発信目的": "ai_role",
+        "アカウントの役割・発信目的": "ai_role",
+        "02. キャラクター設定": "ai_persona",
+        "キャラクター設定": "ai_persona",
+        "03. 強み・アピールポイント(USP)": "_legacy_ai_usp",
+        "強み・アピールポイント(USP)": "_legacy_ai_usp",
+        "自店の強み・アピールポイント(USP)": "_legacy_ai_usp",
+        "自店の強み・アピールポイント": "_legacy_ai_usp",
+        "04. ターゲット層・読者心理": "ai_target_audience",
+        "ターゲット層・読者心理": "ai_target_audience",
+        "05. 発信する専門知識・前提情報": "ai_knowledge",
+        "発信する専門知識・前提情報": "ai_knowledge",
+        "06. 投稿の目的・役割": "ai_post_purpose",
+        "投稿の目的・役割": "ai_post_purpose",
+        "投稿の目的": "ai_post_purpose",
+        "07. 投稿テーマ・カテゴリー": "ai_post_theme",
+        "投稿テーマ・カテゴリー": "ai_post_theme",
         "投稿テーマ": "ai_post_theme",
+        "08. 投稿の切り口・視点": "_legacy_ai_post_angle",
+        "投稿の切り口・視点": "_legacy_ai_post_angle",
+        "09. 投稿作成ルール・構成": "ai_main_prompt",
+        "投稿作成ルール・構成": "ai_main_prompt",
+        "プロンプト": "ai_main_prompt",
+        "10. 口調・文体ルール": "ai_tone_rules",
+        "11. 情報の正確性・信頼性": "_legacy_ai_accuracy",
+        "情報の正確性・信頼性": "_legacy_ai_accuracy",
+        "12. CTA・読者への行動設計": "ai_post_goal",
+        "CTA・読者への行動設計": "ai_post_goal",
+        "13. お手本サンプル": "_legacy_ai_examples",
+        "お手本サンプル": "_legacy_ai_examples",
+        "14. NGルール": "ai_ng_rules",
+        "13. 出力ルール": "ai_output_rules",
+        "13 出力ルール": "ai_output_rules",
+        "15. 出力ルール": "ai_output_rules",
+        "出力ルール": "ai_output_rules",
+        "ハッシュタグ": "ai_hashtags",
+        "固定ハッシュタグ": "ai_hashtags",
     })
-    for r in range(6, min(ws.max_row, 25) + 1):
-        lbl = _norm(ws.cell(r, 1).value)
-        if lbl in label_to_key:
-            val = ws.cell(r, 2).value
-            settings[label_to_key[lbl]] = "" if val is None else str(val)
 
-    header_row = _find_tweet_header_row(ws) or 18
+    header_row = _find_tweet_header_row(ws) or (7 + len(AI_PROMPT_PROFILE_DEFS) + 1)
+    profile_scan_end = min(ws.max_row, max(header_row - 1, 6), 30)
+    legacy_extras: dict[str, str] = {}
+    for r in range(6, profile_scan_end + 1):
+        raw_lbl = _norm(ws.cell(r, 1).value).lstrip("#").strip()
+        if not raw_lbl:
+            continue
+        lbl_sp = re.sub(r"\s+", " ", raw_lbl)
+        target_key = label_to_key.get(raw_lbl) or label_to_key.get(lbl_sp)
+        if not target_key:
+            stripped = re.sub(r"^\d+[\.．\s]*", "", lbl_sp).strip()
+            target_key = label_to_key.get(stripped)
+        if target_key:
+            val = ws.cell(r, 2).value
+            val_s = "" if val is None else str(val)
+            if target_key.startswith("_legacy_"):
+                legacy_extras[target_key] = val_s
+            else:
+                settings[target_key] = val_s
+
+    def _append_unique(dest_key: str, extra_val: str, prefix_tag: str = ""):
+        ev = str(extra_val or "").strip()
+        if not ev:
+            return
+        cur = str(settings.get(dest_key) or "").strip()
+        if ev in cur:
+            return
+        block = f"{prefix_tag}\n{ev}".strip() if prefix_tag else ev
+        settings[dest_key] = f"{cur}\n\n{block}".strip() if cur else block
+
+    _append_unique("ai_knowledge", legacy_extras.get("_legacy_ai_usp", ""), "[強み・USP]")
+    _append_unique("ai_post_conditions", legacy_extras.get("_legacy_ai_post_angle", ""))
+    _append_unique("ai_ng_rules", legacy_extras.get("_legacy_ai_accuracy", ""))
+    ex_legacy = str(legacy_extras.get("_legacy_ai_examples", "") or "").strip()
+    if ex_legacy and _norm(ex_legacy) != _norm(LEGACY_DEFAULT_EXAMPLES):
+        _append_unique("ai_tone_rules", ex_legacy, "[お手本サンプル]")
+
     prompts: list[dict] = []
     for r in range(header_row + 1, ws.max_row + 1):
         txt = str(ws.cell(r, 2).value or "").strip()
@@ -753,23 +920,26 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
     ws.row_dimensions[1].height = 26
 
     # Row 2: 基本スケジュール値
+    mode_raw = _norm(settings.get("mode", "1: ランダム"))
+    mode_val = "0: 上から順" if (mode_raw.startswith("0") or ("上" in mode_raw and "ランダム" not in mode_raw)) else "1: ランダム"
     active_val = settings.get("active", "有効")
     is_enabled = active_val not in ("無効", "停止", "OFF", "off", "0", "false", "FALSE")
     r2_vals = [
         settings.get("time_range", "0:00-0:00"),
         settings.get("weekdays", "毎日"),
         settings.get("interval", "120~360分"),
+        mode_val,
         "有効" if is_enabled else "無効",
         settings.get("memo", DEFAULT_AI_MEMO),
     ]
     for c_idx, val in enumerate(r2_vals, 1):
         cell = ws.cell(2, c_idx, val)
         cell.border = val_border
-        if c_idx <= 3:
+        if c_idx <= 4:
             cell.fill = fill_purple_soft
             cell.font = font_val_purple
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        elif c_idx == 4:
+        elif c_idx == 5:
             cell.fill = fill_active_green if is_enabled else fill_inactive_red
             cell.font = font_active_green if is_enabled else font_inactive_red
             cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -795,13 +965,14 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         settings.get("ai_fallback", ""),
         "1" if str(settings.get("ai_window_link", "1")).strip() != "0" else "0",
         settings.get("ai_api_or_url", ""),
+        settings.get("ai_hashtags", ""),
     ]
     for c_idx, val in enumerate(r4_vals, 1):
         cell = ws.cell(4, c_idx, val)
         cell.border = val_border
         cell.fill = fill_indigo_soft
         cell.font = font_val_indigo
-        cell.alignment = Alignment(horizontal="left" if c_idx == 5 else "center", vertical="center", wrap_text=True)
+        cell.alignment = Alignment(horizontal="left" if c_idx in (5, 6) else "center", vertical="center", wrap_text=True)
     ws.row_dimensions[4].height = 30
 
     # 入力支援ドロップダウン（カンマ複数指定を妨げないようエラー停止なし）
@@ -816,6 +987,12 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         dv_eng.showErrorMessage = False
         ws.add_data_validation(dv_eng)
         dv_eng.add("A4")
+
+        dv_mode = DataValidation(type="list", formula1='"1: ランダム,0: 上から順"', allow_blank=True)
+        dv_mode.errorStyle = "information"
+        dv_mode.showErrorMessage = False
+        ws.add_data_validation(dv_mode)
+        dv_mode.add("D2")
 
         dv_win = DataValidation(type="list", formula1='"1,0"', allow_blank=True)
         dv_win.errorStyle = "information"
@@ -842,7 +1019,7 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
     g_cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
     ws.row_dimensions[5].height = 42
 
-    # Row 6: AIプロンプト構成テーブルヘッダー（AIに【項目名】付きで順に送信）
+    # Row 6: AIプロンプト構成テーブルヘッダー（AIに「# 項目名」形式で順に送信）
     fill_profile_hdr = PatternFill(start_color="4338CA", end_color="4338CA", fill_type="solid")
     for col in range(1, 7):
         pcell = ws.cell(6, col)
@@ -852,12 +1029,12 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         pcell.alignment = Alignment(horizontal="center" if col == 1 else "left", vertical="center")
     ws.merge_cells("B6:C6")
     ws.merge_cells("D6:F6")
-    ws.cell(6, 1, "プロンプト項目 (【】付送信)")
+    ws.cell(6, 1, "プロンプト項目 (# 項目名で送信)")
     ws.cell(6, 2, "AIへ送る設定内容（ここを編集）")
     ws.cell(6, 4, "各項目の説明")
     ws.row_dimensions[6].height = 24
 
-    # Rows 7〜16: 10段構成テーブル（AIが認識しやすい順番）
+    # Rows 7〜20: 14段構成テーブル（導入文 〜 出力ルール、AIへ渡す順番通り）
     fill_white = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
     font_label_dark = Font(name="Yu Gothic UI", size=10, bold=True, color="0F172A")
     font_desc_gray = Font(name="Yu Gothic UI", size=9, bold=False, color="475569")
@@ -892,10 +1069,14 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         )
         ws.row_dimensions[pr].height = min(115, max(38, est_lines * 16 + 10))
 
-    # Row 17: スペーサー
-    ws.row_dimensions[17].height = 10
+    spacer_row = 7 + len(AI_PROMPT_PROFILE_DEFS)
+    tbl_hdr_row = spacer_row + 1
+    data_start_row = tbl_hdr_row + 1
 
-    # Row 18: 個別テーマ・スケジュール一覧ヘッダー
+    # Row 21: スペーサー
+    ws.row_dimensions[spacer_row].height = 10
+
+    # Row 22: 個別テーマ・スケジュール一覧ヘッダー
     hdr_border_tbl = Border(
         left=Side(border_style="thin", color="475569"),
         right=Side(border_style="thin", color="475569"),
@@ -903,17 +1084,17 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         bottom=border_med_purple,
     )
     for c_idx, h_text in enumerate(AI_PROMPT_HEADERS, 1):
-        cell = ws.cell(18, c_idx, h_text)
+        cell = ws.cell(tbl_hdr_row, c_idx, h_text)
         cell.font = font_hdr_sm
         cell.fill = fill_time_hdr if c_idx == 3 else fill_table_hdr
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = hdr_border_tbl
-    ws.row_dimensions[18].height = 26
+    ws.row_dimensions[tbl_hdr_row].height = 26
 
-    # Row 19〜210: プロンプト行＆事前書式
-    total_rows = max(TEMPLATE_MAX_ROW + 10, len(prompts) + 40)
-    for idx in range(total_rows - 18):
-        r = 19 + idx
+    # Row 23〜215: プロンプト行＆事前書式
+    total_rows = max(TEMPLATE_MAX_ROW + 15, len(prompts) + 45)
+    for idx in range(total_rows - tbl_hdr_row):
+        r = data_start_row + idx
         is_even = (r % 2 == 0)
         base_fill = fill_row_even if is_even else fill_row_odd
         time_empty_fill = fill_time_empty_even if is_even else fill_time_empty_odd
@@ -975,30 +1156,30 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         else:
             ws.row_dimensions[r].height = 24
 
-    ws.column_dimensions["A"].width = 22
+    ws.column_dimensions["A"].width = 28
     ws.column_dimensions["B"].width = 52
     ws.column_dimensions["C"].width = 28
     ws.column_dimensions["D"].width = 28
     ws.column_dimensions["E"].width = 34
-    ws.column_dimensions["F"].width = 24
+    ws.column_dimensions["F"].width = 28
 
-    ws.freeze_panes = "A17"
+    ws.freeze_panes = f"A{data_start_row}"
     ws.views.sheetView[0].showGridLines = True
 
     last_r = total_rows
-    ws.conditional_formatting.add("D2", CellIsRule(operator="equal", formula=['"無効"'], fill=fill_inactive_red, font=font_inactive_red))
-    ws.conditional_formatting.add("D2", CellIsRule(operator="equal", formula=['"有効"'], fill=fill_active_green, font=font_active_green))
+    ws.conditional_formatting.add("E2", CellIsRule(operator="equal", formula=['"無効"'], fill=fill_inactive_red, font=font_inactive_red))
+    ws.conditional_formatting.add("E2", CellIsRule(operator="equal", formula=['"有効"'], fill=fill_active_green, font=font_active_green))
 
-    st_rng = f"E17:E{last_r}"
+    st_rng = f"E{data_start_row}:E{last_r}"
     ws.conditional_formatting.add(st_rng, CellIsRule(operator="equal", formula=['"有効"'], fill=fill_active_green, font=font_active_green))
     ws.conditional_formatting.add(st_rng, CellIsRule(operator="equal", formula=['"無効"'], fill=fill_inactive_red, font=font_inactive_red))
-    ws.conditional_formatting.add(st_rng, FormulaRule(formula=['AND(ISBLANK(E17),MOD(ROW(),2)=0)'], fill=fill_row_even))
-    ws.conditional_formatting.add(st_rng, FormulaRule(formula=['AND(ISBLANK(E17),MOD(ROW(),2)=1)'], fill=fill_row_odd))
+    ws.conditional_formatting.add(st_rng, FormulaRule(formula=[f'AND(ISBLANK(E{data_start_row}),MOD(ROW(),2)=0)'], fill=fill_row_even))
+    ws.conditional_formatting.add(st_rng, FormulaRule(formula=[f'AND(ISBLANK(E{data_start_row}),MOD(ROW(),2)=1)'], fill=fill_row_odd))
 
-    pt_rng = f"C17:C{last_r}"
-    ws.conditional_formatting.add(pt_rng, FormulaRule(formula=['LEN(TRIM(C17))>0'], fill=fill_time_set, font=font_time))
-    ws.conditional_formatting.add(pt_rng, FormulaRule(formula=['AND(LEN(TRIM(C17))=0,MOD(ROW(),2)=0)'], fill=fill_time_empty_even))
-    ws.conditional_formatting.add(pt_rng, FormulaRule(formula=['AND(LEN(TRIM(C17))=0,MOD(ROW(),2)=1)'], fill=fill_time_empty_odd))
+    pt_rng = f"C{data_start_row}:C{last_r}"
+    ws.conditional_formatting.add(pt_rng, FormulaRule(formula=[f'LEN(TRIM(C{data_start_row}))>0'], fill=fill_time_set, font=font_time))
+    ws.conditional_formatting.add(pt_rng, FormulaRule(formula=[f'AND(LEN(TRIM(C{data_start_row}))=0,MOD(ROW(),2)=0)'], fill=fill_time_empty_even))
+    ws.conditional_formatting.add(pt_rng, FormulaRule(formula=[f'AND(LEN(TRIM(C{data_start_row}))=0,MOD(ROW(),2)=1)'], fill=fill_time_empty_odd))
 
 
 def migrate_workbook_to_themes(file_path: str) -> bool:
@@ -1091,6 +1272,316 @@ def main():
             if "アカウント情報" in fname or "dm_targets" in fname or fname.startswith("~$"):
                 continue
             migrate_workbook_to_themes(xlsx)
+
+
+def _find_theme_section_bounds(lines: list[str]) -> tuple[int | None, int, str]:
+    sec_start: int | None = None
+    sec_end: int = len(lines)
+    sec_heading: str = "## 5. 発信テーマ"
+    start_num: int | None = None
+
+    start_re = re.compile(
+        r"^(?:#{1,3}\s*)?(?:(\d+)[\.．\)]\s*)?(?:発信テーマ|投稿テーマ|テーマ一覧)(?:[\s（(].*)?$"
+    )
+    end_md_re = re.compile(r"^#{1,2}\s+\d+[\.．\)]\s*")
+    end_num_re = re.compile(r"^(\d+)[\.．\)]\s*\S")
+
+    for i, ln in enumerate(lines):
+        st = unicodedata.normalize("NFKC", ln).strip()
+        if not st:
+            continue
+        if sec_start is None:
+            m_st = start_re.match(st)
+            if m_st:
+                sec_start = i
+                sec_heading = ln.strip()
+                if m_st.group(1):
+                    try:
+                        start_num = int(m_st.group(1))
+                    except Exception:
+                        start_num = None
+                continue
+        else:
+            if end_md_re.match(st):
+                sec_end = i
+                break
+            if start_num is not None:
+                m_en = end_num_re.match(st)
+                if m_en:
+                    try:
+                        if int(m_en.group(1)) == start_num + 1:
+                            sec_end = i
+                            break
+                    except Exception:
+                        pass
+    return sec_start, sec_end, sec_heading
+
+
+def _clean_theme_category_title(title: str) -> str:
+    s = unicodedata.normalize("NFKC", str(title or "")).strip()
+    s = re.sub(r"^#{1,4}\s*", "", s)
+    s = re.sub(r"^(?:【([^】]+)】|\[([^\]]+)\])$", lambda m: (m.group(1) or m.group(2) or "").strip(), s)
+    s = re.sub(r"^[■□◆◇▼●◎★☆①-⑳]\s*", "", s)
+    s = re.sub(r"^(?:テーマ|カテゴリ|カテゴリー|パターン)\s*[A-Za-z0-9０-９一-十]+\s*[:：\.．\)）\s]\s*", "", s)
+    s = re.sub(r"^第\s*\d+\s*(?:回|章|部|弾)\s*[:：\.．\s]*", "", s)
+    s = re.sub(r"^[A-Za-z][\.．:：\)\]、]\s*", "", s)
+    s = re.sub(r"^[A-Za-z]\s+(?=\S)", "", s)
+    s = re.sub(r"^\d+[\.．:：\)]\s*", "", s)
+    return s.strip() or str(title or "").strip()
+
+
+def _looks_like_flat_theme_lines(lines: list[str]) -> bool:
+    clean = [ln.strip() for ln in lines if ln.strip()]
+    if len(clean) < 3:
+        return False
+    sent_end = sum(1 for ln in clean if ln.endswith(("。", "！", "？", ".", "!", "?")))
+    avg_len = sum(len(ln) for ln in clean) / max(len(clean), 1)
+    return (sent_end <= len(clean) * 0.4) and (avg_len <= 45)
+
+
+def _extract_category_letter(raw_heading: str, cat_index: int) -> str:
+    s = unicodedata.normalize("NFKC", str(raw_heading or "")).strip()
+    s = re.sub(r"^#{1,4}\s*", "", s).strip()
+    m = re.match(r"^(?:テーマ|カテゴリ|カテゴリー|パターン)?\s*([A-Za-z])(?:[\.．:：\)\]、\s]|$)", s)
+    if m:
+        return m.group(1).upper()
+    return chr(ord("A") + (cat_index % 26))
+
+
+def parse_interleaved_themes_with_slots(raw_text: str) -> tuple[list[dict], list[dict]]:
+    """
+    様々な書式のテーマ一覧を柔軟に解析し、(categories, ordered_entries) を返す。
+    ordered_entries の各要素:
+      {"slot": "A1", "category": "...", "topic": "...", "text": "【今回の発信テーマ】..."}
+    ・例:
+      A. 飛田新地の基礎知識
+      飛田新地とはどのような場所なのか   -> A1
+      飛田新地の歴史                     -> A2
+    """
+    src = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not src:
+        return [], []
+
+    lines = src.split("\n")
+    sec_start, sec_end, _ = _find_theme_section_bounds(lines)
+    target_lines = lines[sec_start + 1:sec_end] if sec_start is not None else lines
+
+    non_empty = [ln.strip() for ln in target_lines if ln.strip()]
+    if len(non_empty) >= 2:
+        first_norm = unicodedata.normalize("NFKC", non_empty[0]).strip().lstrip("#").strip()
+        if first_norm in ("発信テーマ", "投稿テーマ", "投稿テーマ（切り口）", "テーマ一覧", "テーマ"):
+            idx_first = next((i for i, l in enumerate(target_lines) if l.strip()), 0)
+            target_lines = target_lines[idx_first + 1:]
+
+    categories: list[dict] = []
+    current_cat: dict | None = None
+    last_num_bullet = 0
+
+    heading_md_re = re.compile(r"^#{1,4}\s+(.+)$")
+    heading_alpha_re = re.compile(r"^([A-Za-z][\.．:：\)\]、]\s*\S.+)$")
+    heading_alpha_sp_re = re.compile(r"^([A-Z])\s+(\S.+)$")
+    heading_alpha_jp_re = re.compile(r"^([A-Z])\s+([^\x00-\x7F].*)$")
+    heading_bracket_re = re.compile(r"^(?:【([^】]+)】|\[([^\]]+)\])$")
+    heading_symbol_re = re.compile(r"^[■□◆◇▼●◎★☆①-⑳]\s*(.+)$")
+    heading_named_re = re.compile(r"^(?:(?:テーマ|カテゴリ|カテゴリー|パターン)\s*[A-Za-z0-9]+\s*[:：\.．\)）\s]\s*\S.+|第\s*\d+\s*(?:回|章|部|弾)\s*[:：\.．\s]*\S.+)$")
+    bullet_re = re.compile(r"^\s*(?:[-*・•▪▫◦]|(\d+)[\.．\)])\s*(.+)$")
+    num_only_re = re.compile(r"^\s*(\d+)[\.．\)]\s*(.+)$")
+    num_section_re = re.compile(r"^(\d+)[\.．\)]\s*\S")
+
+    norm_lines = [unicodedata.normalize("NFKC", ln).strip() for ln in target_lines if ln.strip()]
+    alpha_sp_letters = {
+        m.group(1) for nl in norm_lines for m in [heading_alpha_sp_re.match(nl)] if m
+    }
+    allow_alpha_space = ("A" in alpha_sp_letters and "B" in alpha_sp_letters)
+
+    has_explicit_cat = any(
+        heading_md_re.match(nl)
+        or heading_alpha_re.match(nl)
+        or (allow_alpha_space and heading_alpha_sp_re.match(nl))
+        or heading_alpha_jp_re.match(nl)
+        or heading_bracket_re.match(nl)
+        or heading_symbol_re.match(nl)
+        or heading_named_re.match(nl)
+        for nl in norm_lines
+    )
+    use_numbered_as_cat = False
+    if not has_explicit_cat:
+        num_indices = [i for i, nl in enumerate(norm_lines) if num_only_re.match(nl)]
+        if len(num_indices) >= 2:
+            has_child_between = any(
+                (i2 - i1) > 1 for i1, i2 in zip(num_indices, num_indices[1:])
+            ) or (num_indices[-1] < len(norm_lines) - 1)
+            if has_child_between:
+                use_numbered_as_cat = True
+
+    def _start_cat(raw_head: str, cleaned_title: str) -> dict:
+        cat_obj = {
+            "title": cleaned_title,
+            "slot_letter": _extract_category_letter(raw_head, len(categories)),
+            "items": [],
+        }
+        categories.append(cat_obj)
+        return cat_obj
+
+    for ln in target_lines:
+        st_raw = ln.strip()
+        if not st_raw:
+            continue
+        st = unicodedata.normalize("NFKC", st_raw)
+
+        if sec_start is not None:
+            m_num_sec = num_section_re.match(st)
+            if m_num_sec and current_cat is not None and len(categories) >= 2:
+                sec_num = int(m_num_sec.group(1))
+                if sec_num >= 6 and sec_num != last_num_bullet + 1:
+                    break
+
+        m_md = heading_md_re.match(st)
+        m_alpha = heading_alpha_re.match(st)
+        m_alpha_sp = heading_alpha_sp_re.match(st) if allow_alpha_space else heading_alpha_jp_re.match(st)
+        m_brk = heading_bracket_re.match(st)
+        m_sym = heading_symbol_re.match(st)
+        m_named = heading_named_re.match(st)
+        m_num = num_only_re.match(st) if use_numbered_as_cat else None
+        m_bul = bullet_re.match(unicodedata.normalize("NFKC", ln))
+
+        if m_md:
+            raw_h = m_md.group(1).strip()
+            current_cat = _start_cat(raw_h, _clean_theme_category_title(raw_h))
+            last_num_bullet = 0
+        elif m_alpha and not m_bul:
+            raw_h = m_alpha.group(1).strip()
+            current_cat = _start_cat(raw_h, _clean_theme_category_title(raw_h))
+            last_num_bullet = 0
+        elif m_alpha_sp and not m_bul:
+            current_cat = _start_cat(st, _clean_theme_category_title(st))
+            last_num_bullet = 0
+        elif m_brk and not m_bul:
+            inner_b = (m_brk.group(1) or m_brk.group(2) or "").strip()
+            if inner_b not in ("今回の発信テーマ", "今回の切り口・トピック"):
+                current_cat = _start_cat(inner_b, _clean_theme_category_title(inner_b))
+                last_num_bullet = 0
+        elif m_sym and not m_bul:
+            raw_h = m_sym.group(1).strip()
+            current_cat = _start_cat(raw_h, _clean_theme_category_title(raw_h))
+            last_num_bullet = 0
+        elif m_named and not m_bul:
+            current_cat = _start_cat(st, _clean_theme_category_title(st))
+            last_num_bullet = 0
+        elif m_num:
+            raw_h = m_num.group(2).strip()
+            current_cat = _start_cat(st, _clean_theme_category_title(raw_h))
+            last_num_bullet = 0
+        elif m_bul and current_cat is not None:
+            if m_bul.group(1):
+                try:
+                    last_num_bullet = int(m_bul.group(1))
+                except Exception:
+                    pass
+            item_txt = m_bul.group(2).strip()
+            if item_txt:
+                current_cat["items"].append(item_txt)
+        elif current_cat is not None and not st.startswith("#"):
+            if _clean_theme_category_title(st_raw) != current_cat["title"] or current_cat["items"]:
+                current_cat["items"].append(st_raw)
+            last_num_bullet = 0
+
+    if not categories:
+        explicit_bullets: list[str] = []
+        plain_items: list[str] = []
+        for ln in target_lines:
+            st_raw = ln.strip()
+            if not st_raw:
+                continue
+            m_bul = bullet_re.match(unicodedata.normalize("NFKC", ln))
+            if m_bul:
+                val = m_bul.group(2).strip()
+                if val:
+                    explicit_bullets.append(val)
+            else:
+                plain_items.append(st_raw)
+
+        flat_vals = explicit_bullets if len(explicit_bullets) >= 2 else (
+            plain_items if _looks_like_flat_theme_lines(plain_items) else []
+        )
+        if flat_vals:
+            return [], [
+                {
+                    "slot": f"#{i + 1}",
+                    "category": v,
+                    "topic": "",
+                    "text": f"【今回の発信テーマ】\n{v}",
+                }
+                for i, v in enumerate(flat_vals)
+            ]
+        return [], []
+
+    max_len = max((len(c["items"]) for c in categories), default=0)
+    interleaved: list[dict] = []
+    if max_len == 0:
+        for c in categories:
+            interleaved.append({
+                "slot": c["slot_letter"],
+                "category": c["title"],
+                "topic": "",
+                "text": f"【今回の発信テーマ】\n{c['title']}",
+            })
+        return categories, interleaved
+
+    for round_idx in range(max_len):
+        for c in categories:
+            items = c["items"]
+            slot_lbl = f"{c['slot_letter']}{round_idx + 1}"
+            if not items:
+                if round_idx == 0:
+                    interleaved.append({
+                        "slot": c["slot_letter"],
+                        "category": c["title"],
+                        "topic": "",
+                        "text": f"【今回の発信テーマ】\n{c['title']}",
+                    })
+            elif round_idx < len(items):
+                topic_txt = items[round_idx]
+                interleaved.append({
+                    "slot": slot_lbl,
+                    "category": c["title"],
+                    "topic": topic_txt,
+                    "text": f"【今回の発信テーマ】{c['title']}\n【今回の切り口・トピック】{topic_txt}",
+                })
+    return categories, interleaved
+
+
+def parse_interleaved_themes_text(raw_text: str) -> tuple[list[dict], list[str]]:
+    """
+    様々な書式のテーマ一覧を柔軟に解析し、(categories, ordered_prompts) を返す。
+    単一テーマの説明文（1〜2行の通常文章など）の場合は ([], []) を返す。
+    """
+    categories, entries = parse_interleaved_themes_with_slots(raw_text)
+    return categories, [e["text"] for e in entries]
+
+
+
+def replace_theme_section_in_prompt(raw_prompt: str) -> tuple[str, bool]:
+    """
+    共通【プロンプト】内の「## 5. 発信テーマ」（または「5. 発信テーマ」）〜次のセクション直前を、
+    個別行で渡す運用向けの1行指示へ置き換える。
+    """
+    src = str(raw_prompt or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not src.strip():
+        return src, False
+    lines = src.split("\n")
+    sec_start, sec_end, sec_heading = _find_theme_section_bounds(lines)
+    if sec_start is None:
+        return src, False
+
+    replacement = [
+        sec_heading,
+        "",
+        "毎回あわせて指定される【今回の発信テーマ】および【今回の切り口・トピック】1つのみに沿って投稿を1件作成してください。",
+        "",
+    ]
+    new_lines = lines[:sec_start] + replacement + lines[sec_end:]
+    return "\n".join(new_lines).strip(), True
 
 
 if __name__ == "__main__":
