@@ -944,8 +944,8 @@ def export_account_zip(
     logger=None,
 ) -> dict:
     """
-    1アカウント分のプロファイル（キャッシュ・ロック除外）＋ポータブルセッション＋Excel/画像/設定を
-    1つの .zip に書き出す。
+    1アカウント分のプロファイル（キャッシュ・ロック除外）＋ポータブルセッション＋account_manifest.json のみを
+    1つの .zip に書き出す（Excel・画像・他メタファイルは含めない）。
     """
     accounts = list_exportable_accounts(app_dir)
     cid = normalize_id(target_clean_id)
@@ -955,7 +955,6 @@ def export_account_zip(
 
     profile_dir = acc.get("profile_dir")
     profile_dir_name = acc.get("profile_dir_name") or sanitize_profile_name(cid)
-    excel_path = acc.get("excel_path")
 
     # portable_session.json 情報
     ps_data = read_portable_session(profile_dir) if profile_dir else None
@@ -977,18 +976,15 @@ def export_account_zip(
         except Exception:
             pass
 
-    data_files: list[str] = []
     profile_files_count = 0
     skipped_files_count = 0
-
-    img_items, img_remap = _collect_account_images_for_export(app_dir, cid, excel_path)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_zip_path)), exist_ok=True)
     tmp_zip = f"{out_zip_path}.tmp"
 
     try:
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            # 1. profile/
+            # 1. profile/ のみ書き出し（キャッシュ・ロック除外）
             if profile_dir and os.path.isdir(profile_dir):
                 for root, dirs, files in os.walk(profile_dir):
                     # キャッシュ系ディレクトリは枝刈り
@@ -1010,59 +1006,7 @@ def export_account_zip(
                                 raise
                             skipped_files_count += 1
 
-            # 2. data/ (Excel)
-            excel_arc = ""
-            if excel_path and os.path.isfile(excel_path):
-                excel_arc = f"data/{os.path.basename(excel_path)}"
-                zf.write(excel_path, excel_arc)
-                data_files.append(excel_arc)
-
-            # 3. data/images/
-            image_arcs: list[str] = []
-            for disk_p, arc_p in img_items:
-                if os.path.isfile(disk_p):
-                    zf.write(disk_p, arc_p)
-                    image_arcs.append(arc_p)
-
-            # 4. data/meta/ (ai_post_history slice, image_history slice, session_status entry)
-            meta_payload: dict = {}
-            ai_hist_path = os.path.join(app_dir, "ai_post_history.json")
-            if os.path.isfile(ai_hist_path):
-                try:
-                    with open(ai_hist_path, "r", encoding="utf-8") as f:
-                        ah = json.load(f)
-                    if isinstance(ah, dict) and cid in ah:
-                        meta_payload["ai_post_history"] = ah[cid]
-                except Exception:
-                    pass
-            img_hist_path = os.path.join(app_dir, "image_history.json")
-            if os.path.isfile(img_hist_path) and image_arcs:
-                try:
-                    with open(img_hist_path, "r", encoding="utf-8") as f:
-                        ih = json.load(f)
-                    if isinstance(ih, dict):
-                        bundled_names = {os.path.basename(p) for p in image_arcs}
-                        meta_payload["image_history"] = {
-                            k: [rec for rec in v if normalize_id(rec.get("account", "")) == cid]
-                            for k, v in ih.items()
-                            if k in bundled_names and isinstance(v, list)
-                        }
-                except Exception:
-                    pass
-            ss_path = os.path.join(app_dir, "session_status.json")
-            if os.path.isfile(ss_path):
-                try:
-                    with open(ss_path, "r", encoding="utf-8") as f:
-                        ss = json.load(f)
-                    if isinstance(ss, dict) and cid in ss:
-                        meta_payload["session_status"] = ss[cid]
-                except Exception:
-                    pass
-            if meta_payload:
-                meta_arc = "data/meta/account_meta.json"
-                zf.writestr(meta_arc, json.dumps(meta_payload, ensure_ascii=False, indent=2))
-                data_files.append(meta_arc)
-
+            # 2. account_manifest.json のみ書き出し
             manifest = {
                 "format_version": MANIFEST_FORMAT_VERSION,
                 "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1079,10 +1023,10 @@ def export_account_zip(
                 "cookie_count": cookie_count,
                 "local_storage_origins": origin_list,
                 "profile_files_count": profile_files_count,
-                "excel_file": excel_arc,
-                "data_files": data_files,
-                "image_files": image_arcs,
-                "image_ref_remap": img_remap,
+                "excel_file": "",
+                "data_files": [],
+                "image_files": [],
+                "image_ref_remap": {},
             }
             zf.writestr(MANIFEST_FILENAME, json.dumps(manifest, ensure_ascii=False, indent=2))
 
@@ -1098,7 +1042,7 @@ def export_account_zip(
     if logger:
         logger.info(
             f"📤 [アカウント書き出し完了] {acc['account_id']} -> {os.path.basename(out_zip_path)} "
-            f"(ポータブルセッション={'あり' if ps_data else 'なし'}, Cookie={cookie_count}件, 画像={len(image_arcs)}枚)"
+            f"(account_manifest.json + profile/ のみ / セッション={'あり' if ps_data else 'なし'}, Cookie={cookie_count}件)"
         )
     return manifest
 
@@ -1265,14 +1209,12 @@ def _rewrite_excel_paths_after_import(
 def import_account_zip(
     zip_path: str,
     app_dir: str,
-    overwrite_mode: str = "overwrite_all",
+    overwrite_mode: str = "profile_only",
     logger=None,
 ) -> dict:
     """
     アカウント .zip を安全検証（Zip Slip対策）のうえ復元する。
-    overwrite_mode:
-      - "overwrite_all": 既存プロファイル・Excel・アカウント行をすべて最新で上書き
-      - "profile_only": プロファイル＆アカウント行のみ更新（既存Excelは維持）
+    対象は account_manifest.json と profile/ のみ（Excel・画像・data/ 配下は展開しない）。
     """
     preview = inspect_account_zip(zip_path, app_dir)
     manifest = preview["manifest"]
@@ -1293,17 +1235,12 @@ def import_account_zip(
 
     restored_profile_files = 0
     skipped_stale_cookies = 0
-    restored_excel = ""
-    excel_skipped = False
-    restored_images = 0
-    rewritten_paths = 0
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         _check_zip_archive_security(zf)
 
-        # 1. profile/ 復元（上書き時は既存プロファイルをバックアップ無しでクリーン再構築 or 上書き）
-        if overwrite_mode in ("overwrite_all", "profile_only") and os.path.isdir(target_prof_dir):
-            # 古い暗号化 Cookies / ロック をまず確実に削除
+        # 1. profile/ のみ復元（古い暗号化 Cookies / ロックを除去したうえで上書き展開）
+        if os.path.isdir(target_prof_dir):
             remove_stale_cookies_and_locks(target_prof_dir)
 
         for info in zf.infolist():
@@ -1323,85 +1260,6 @@ def import_account_zip(
                 with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
                     shutil.copyfileobj(src_f, dst_f)
                 restored_profile_files += 1
-
-            elif norm_name.startswith("data/images/"):
-                rel_img = norm_name[len("data/images/"):]
-                if not rel_img:
-                    continue
-                images_root = os.path.join(app_dir, "images")
-                os.makedirs(images_root, exist_ok=True)
-                dest_img = validate_zip_member_path(rel_img, images_root)
-                os.makedirs(os.path.dirname(dest_img), exist_ok=True)
-                with zf.open(info, "r") as src_f, open(dest_img, "wb") as dst_f:
-                    shutil.copyfileobj(src_f, dst_f)
-                restored_images += 1
-
-            elif norm_name.startswith("data/") and not norm_name.startswith("data/meta/") and norm_name.lower().endswith(".xlsx"):
-                excel_rel = os.path.basename(norm_name[len("data/"):])
-                if not excel_rel:
-                    continue
-                dest_excel = validate_zip_member_path(excel_rel, app_dir)
-                if overwrite_mode == "profile_only" and os.path.isfile(dest_excel):
-                    excel_skipped = True
-                else:
-                    os.makedirs(os.path.dirname(dest_excel), exist_ok=True)
-                    with zf.open(info, "r") as src_f, open(dest_excel, "wb") as dst_f:
-                        shutil.copyfileobj(src_f, dst_f)
-                    restored_excel = excel_rel
-                    rewritten_paths += _rewrite_excel_paths_after_import(
-                        dest_excel,
-                        app_dir=app_dir,
-                        source_app_dir=str(manifest.get("source_app_dir") or ""),
-                        image_ref_remap=dict(manifest.get("image_ref_remap") or {}),
-                    )
-
-            elif norm_name == "data/meta/account_meta.json":
-                try:
-                    meta_obj = json.loads(zf.read(info).decode("utf-8"))
-                    if isinstance(meta_obj, dict):
-                        if "ai_post_history" in meta_obj:
-                            ah_path = os.path.join(app_dir, "ai_post_history.json")
-                            ah = {}
-                            if os.path.isfile(ah_path):
-                                try:
-                                    with open(ah_path, "r", encoding="utf-8") as f:
-                                        ah = json.load(f)
-                                except Exception:
-                                    ah = {}
-                            if isinstance(ah, dict):
-                                ah[cid] = meta_obj["ai_post_history"]
-                                with open(ah_path, "w", encoding="utf-8") as f:
-                                    json.dump(ah, f, ensure_ascii=False, indent=2)
-                        if "image_history" in meta_obj and isinstance(meta_obj["image_history"], dict):
-                            ih_path = os.path.join(app_dir, "image_history.json")
-                            ih = {}
-                            if os.path.isfile(ih_path):
-                                try:
-                                    with open(ih_path, "r", encoding="utf-8") as f:
-                                        ih = json.load(f)
-                                except Exception:
-                                    ih = {}
-                            if isinstance(ih, dict):
-                                for img_fn, recs in meta_obj["image_history"].items():
-                                    existing_recs = [r for r in (ih.get(img_fn) or []) if normalize_id(r.get("account", "")) != cid]
-                                    ih[img_fn] = existing_recs + list(recs)
-                                with open(ih_path, "w", encoding="utf-8") as f:
-                                    json.dump(ih, f, ensure_ascii=False, indent=2)
-                        if "session_status" in meta_obj:
-                            ss_path = os.path.join(app_dir, "session_status.json")
-                            ss = {}
-                            if os.path.isfile(ss_path):
-                                try:
-                                    with open(ss_path, "r", encoding="utf-8") as f:
-                                        ss = json.load(f)
-                                except Exception:
-                                    ss = {}
-                            if isinstance(ss, dict):
-                                ss[cid] = meta_obj["session_status"]
-                                with open(ss_path, "w", encoding="utf-8") as f:
-                                    json.dump(ss, f, ensure_ascii=False, indent=2)
-                except Exception:
-                    pass
 
     # 2. 再バインド設定（古いDPAPI Cookiesとロック除去 + .portable_needs_rebind 作成）
     os.makedirs(target_prof_dir, exist_ok=True)
@@ -1439,17 +1297,17 @@ def import_account_zip(
         "skipped_stale_cookies": skipped_stale_cookies,
         "has_portable_session": has_portable_session(target_prof_dir),
         "cookie_count": len((read_portable_session(target_prof_dir) or {}).get("cookies") or []),
-        "restored_excel": restored_excel,
-        "excel_skipped": excel_skipped,
-        "restored_images": restored_images,
-        "rewritten_paths": rewritten_paths,
+        "restored_excel": "",
+        "excel_skipped": False,
+        "restored_images": 0,
+        "rewritten_paths": 0,
         "upsert_action": upsert_action,
         "rebind_armed": True,
     }
     if logger:
         logger.info(
             f"📥 [アカウント取り込み完了] {result['account_id']} "
-            f"(アカウント表={upsert_action} / プロファイル={target_prof_name} / "
-            f"再バインド予約=ON / Excel={restored_excel or ('既存維持' if excel_skipped else 'なし')} / 画像={restored_images}枚)"
+            f"(account_manifest.json + profile/ のみ / アカウント表={upsert_action} / "
+            f"プロファイル={target_prof_name} / 再バインド予約=ON)"
         )
     return result

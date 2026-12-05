@@ -4,10 +4,12 @@
 AIポスト生成＆AI専用固定Chromeウィンドウ連携エンジン
 ====================================================
 - 固定ポストとは完全に分離された「AIポスト」シート向けの投稿生成モジュール
-- 18種AIエンジン対応:
-  groq / gemini / duckai / venice / deepai / talkai / chatgpt / qwen /
-  mistral / grok / deepseek / claude / perplexity / copilot / openrouter /
-  ollama / lmstudio / chrome_builtin
+- 19種AIエンジン対応（グループ① 7種 ➔ グループ② 13種、gemini重複統合＋旧talkai互換）:
+  ① ログイン・API不要グループ（常時候補 7種）:
+     duckai ➔ gemini ➔ venice ➔ plai ➔ deepai ➔ copilot ➔ pollinations
+  ② その他（APIキー設定済み / ローカル起動中 / 開いているタブのみ対象・13種）:
+     groq ➔ gemini ➔ chatgpt ➔ grok ➔ claude ➔ perplexity ➔ deepseek ➔
+     qwen ➔ mistral ➔ openrouter ➔ ollama ➔ lmstudio ➔ chrome_builtin
 - AI専用ウィンドウ (browser_sessions/_AI_DEDICATED_WINDOW, CDP port 9333) は
   各Xアカウントのブラウザウィンドウとは完全に分離された「固定ウィンドウ」として運用
 """
@@ -24,30 +26,31 @@ import random
 import threading
 import subprocess
 import urllib.request
+import urllib.parse
 import urllib.error
 import http.cookiejar
 import hashlib
 import unicodedata
 from datetime import datetime
 
+# ① ログイン・API不要グループ（常時候補 7種）
 NO_LOGIN_AI_ENGINES = [
     "duckai",
-    "talkai",
-    "deepai",
+    "gemini",
     "venice",
+    "plai",
+    "deepai",
+    "copilot",
+    "pollinations",
 ]
 
-SUPPORTED_AI_ENGINES = [
-    "duckai",
-    "talkai",
-    "deepai",
-    "venice",
+# ② その他グループ（APIキー設定済み / ローカル起動中 / 開いているタブのみ対象・13種）
+CONDITIONAL_AI_ENGINES = [
     "groq",
     "gemini",
     "chatgpt",
     "grok",
     "claude",
-    "copilot",
     "perplexity",
     "deepseek",
     "qwen",
@@ -58,6 +61,32 @@ SUPPORTED_AI_ENGINES = [
     "chrome_builtin",
 ]
 
+LEGACY_AI_ENGINES = {"talkai"}
+
+SUPPORTED_AI_ENGINES = [
+    "duckai",
+    "gemini",
+    "venice",
+    "plai",
+    "deepai",
+    "copilot",
+    "pollinations",
+    "groq",
+    "chatgpt",
+    "grok",
+    "claude",
+    "perplexity",
+    "deepseek",
+    "qwen",
+    "mistral",
+    "openrouter",
+    "ollama",
+    "lmstudio",
+    "chrome_builtin",
+]
+
+ALL_RECOGNIZED_ENGINES = set(SUPPORTED_AI_ENGINES) | LEGACY_AI_ENGINES
+
 AI_WINDOW_PROFILE_NAME = "_AI_DEDICATED_WINDOW"
 AI_WINDOW_CDP_PORT = 9333
 
@@ -66,7 +95,9 @@ DEFAULT_MODELS = {
     "gemini": "gemini-2.5-flash",
     "duckai": "gpt-4o-mini",
     "venice": "venice-uncensored",
+    "plai": "free",
     "deepai": "standard",
+    "pollinations": "openai",
     "talkai": "gpt-4o-mini",
     "chatgpt": "gpt-4o-mini",
     "qwen": "qwen-plus",
@@ -86,7 +117,9 @@ ENV_KEY_MAP = {
     "groq": ["GROQ_API_KEY"],
     "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "venice": ["VENICE_API_KEY"],
+    "plai": ["PLAI_API_KEY"],
     "deepai": ["DEEPAI_API_KEY"],
+    "pollinations": ["POLLINATIONS_API_KEY"],
     "chatgpt": ["OPENAI_API_KEY"],
     "qwen": ["DASHSCOPE_API_KEY", "QWEN_API_KEY"],
     "mistral": ["MISTRAL_API_KEY"],
@@ -109,19 +142,41 @@ WEB_CHAT_URLS = {
     "copilot": "https://copilot.microsoft.com/",
     "duckai": "https://duck.ai/",
     "venice": "https://venice.ai/chat",
+    "plai": "https://plai.chat/",
     "deepai": "https://deepai.org/chat",
+    "pollinations": "https://pollinations.ai/",
     "talkai": "https://talkai.info/ja/",
     "groq": "https://console.groq.com/playground",
     "openrouter": "https://openrouter.ai/chat",
     "chrome_builtin": "about:blank",
 }
 
+ENGINE_TAB_DOMAINS = {
+    "groq": ("console.groq.com", "groq.com"),
+    "gemini": ("gemini.google.com",),
+    "chatgpt": ("chatgpt.com", "chat.openai.com"),
+    "grok": ("grok.com", "x.com/i/grok"),
+    "claude": ("claude.ai",),
+    "perplexity": ("perplexity.ai",),
+    "deepseek": ("chat.deepseek.com",),
+    "qwen": ("chat.qwen.ai", "tongyi.aliyun.com"),
+    "mistral": ("chat.mistral.ai",),
+    "openrouter": ("openrouter.ai",),
+    "plai": ("plai.chat",),
+    "pollinations": ("pollinations.ai",),
+    "copilot": ("copilot.microsoft.com",),
+    "duckai": ("duck.ai",),
+    "venice": ("venice.ai",),
+    "deepai": ("deepai.org",),
+}
+
 WEB_ONLY_OR_WEB_FIRST_ENGINES = {
     "duckai",
     "venice",
+    "plai",
     "deepai",
-    "talkai",
     "copilot",
+    "talkai",
     "chrome_builtin",
 }
 
@@ -374,6 +429,184 @@ def save_ai_history_entry(clean_id: str, text: str, engine: str, app_dir: str | 
         pass
 
 
+AI_SKIP_DB_FILE = "ai_skip_history.json"
+
+
+def load_ai_skip_db(app_dir: str | None = None) -> dict:
+    p = os.path.join(app_dir or get_app_dir(), AI_SKIP_DB_FILE)
+    if not os.path.exists(p):
+        return {}
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_ai_skip_db_entry(
+    clean_id: str,
+    reason: str,
+    engine: str = "",
+    sheet_name: str = "",
+    theme_label: str = "",
+    matched_ng_words: list[str] | None = None,
+    output_preview: str = "",
+    detail: str = "",
+    app_dir: str | None = None,
+) -> dict:
+    p = os.path.join(app_dir or get_app_dir(), AI_SKIP_DB_FILE)
+    db = load_ai_skip_db(app_dir)
+    key = (clean_id or "default").strip() or "default"
+    arr = db.get(key, [])
+    if not isinstance(arr, list):
+        arr = []
+    entry = {
+        "reason": str(reason or "skipped"),
+        "engine": str(engine or ""),
+        "sheet_name": str(sheet_name or ""),
+        "theme": str(theme_label or ""),
+        "matched_ng_words": list(matched_ng_words or []),
+        "output_preview": str(output_preview or "")[:160],
+        "detail": str(detail or "")[:240],
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    arr.append(entry)
+    db[key] = arr[-100:]
+    try:
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(db, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    return entry
+
+
+def get_skipped_themes_set(
+    clean_id: str,
+    sheet_name: str = "",
+    app_dir: str | None = None,
+) -> set[str]:
+    """
+    ai_skip_history.json から、対象アカウント(clean_id)でスキップ登録済みの
+    正規化テーマラベル集合を返す。sheet_name 指定時は該当シート(または空シート)を優先する。
+    """
+    db = load_ai_skip_db(app_dir)
+    key = (clean_id or "default").strip() or "default"
+    arr = db.get(key, [])
+    if not isinstance(arr, list):
+        return set()
+    target_sheet = unicodedata.normalize("NFKC", str(sheet_name or "")).strip().lower()
+    out: set[str] = set()
+    for it in arr:
+        if not isinstance(it, dict):
+            continue
+        it_sheet = unicodedata.normalize("NFKC", str(it.get("sheet_name") or "")).strip().lower()
+        if target_sheet and it_sheet and it_sheet != target_sheet:
+            continue
+        th = unicodedata.normalize("NFKC", str(it.get("theme") or "")).strip().lower()
+        th = re.sub(r"\s+", " ", th)
+        if th:
+            out.add(th)
+    return out
+
+
+def parse_ng_words(raw_ng_words: str) -> list[str]:
+    if not raw_ng_words:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,、;；\r\n]+", str(raw_ng_words)):
+        tok = part.strip()
+        if not tok:
+            continue
+        key = unicodedata.normalize("NFKC", tok).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(tok)
+    return out
+
+
+def find_ng_words_in_text(text: str, raw_ng_words: str) -> list[str]:
+    words = parse_ng_words(raw_ng_words)
+    if not words:
+        return []
+    norm_text = unicodedata.normalize("NFKC", str(text or "")).lower()
+    if not norm_text:
+        return []
+    matched: list[str] = []
+    for w in words:
+        norm_w = unicodedata.normalize("NFKC", w).lower()
+        if norm_w and norm_w in norm_text:
+            matched.append(w)
+    return matched
+
+
+def _get_open_ai_window_urls(port: int = AI_WINDOW_CDP_PORT) -> list[str]:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.25):
+            pass
+    except Exception:
+        return []
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{int(port)}/json/list", timeout=0.5) as resp:
+            targets = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(targets, list):
+            return []
+        urls: list[str] = []
+        for t in targets:
+            if not isinstance(t, dict):
+                continue
+            if t.get("type", "page") != "page":
+                continue
+            u = str(t.get("url") or "").strip().lower()
+            if u and u not in ("about:blank", "chrome://newtab/", "edge://newtab/"):
+                urls.append(u)
+        return urls
+    except Exception:
+        return []
+
+
+def _is_engine_tab_open(engine: str, open_urls: list[str]) -> bool:
+    if not open_urls:
+        return False
+    domains = ENGINE_TAB_DOMAINS.get(engine, ())
+    if not domains and engine in WEB_CHAT_URLS:
+        host = WEB_CHAT_URLS[engine].split("//")[-1].split("/")[0].lower()
+        if host and host != "about:blank":
+            domains = (host,)
+    return any(dom in u for u in open_urls for dom in domains if dom)
+
+
+def _is_local_llm_running(engine: str, custom_url: str = "") -> bool:
+    eng = engine.strip().lower()
+    if eng == "ollama":
+        base = (custom_url or "http://127.0.0.1:11434").rstrip("/")
+        probe_url = base if base.endswith("/api/tags") else f"{base}/api/tags"
+        default_host, default_port = "127.0.0.1", 11434
+    elif eng == "lmstudio":
+        base = (custom_url or "http://127.0.0.1:1234/v1").rstrip("/")
+        probe_url = base if base.endswith("/models") else f"{base}/models"
+        default_host, default_port = "127.0.0.1", 1234
+    else:
+        return False
+
+    try:
+        parsed = urllib.parse.urlparse(probe_url)
+        host = parsed.hostname or default_host
+        port = parsed.port or (443 if parsed.scheme == "https" else default_port)
+        with socket.create_connection((host, int(port)), timeout=0.3):
+            pass
+    except Exception:
+        return False
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(probe_url, timeout=0.5) as resp:
+            return 200 <= resp.status < 400
+    except Exception:
+        return False
+
+
 FIXED_AI_SYSTEM_PROMPT = ""
 
 
@@ -554,14 +787,36 @@ def get_next_ai_theme_from_box(
     state_key: str = "default",
     app_dir: str | None = None,
     advance: bool = False,
+    excluded_themes: set[str] | None = None,
 ) -> tuple[str, int, int, str]:
     """
     テーマ入力欄の複数テーマ一覧から今回使う1件を順番（交互順）に返す。
+    excluded_themes が指定された場合はスキップDB登録済みテーマを除外する。
     戻り値: (selected_item, current_1based_index, total_count, next_item)
     """
-    items = extract_theme_candidates(raw_theme_text)
-    if not items:
+    all_items = extract_theme_candidates(raw_theme_text)
+    if not all_items:
         return "", 0, 0, ""
+
+    if excluded_themes:
+        norm_excl = {
+            re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(x or "")).strip().lower())
+            for x in excluded_themes
+            if str(x or "").strip()
+        }
+        items = [
+            it
+            for it in all_items
+            if (
+                re.sub(r"\s+", " ", unicodedata.normalize("NFKC", it).strip().lower()) not in norm_excl
+                and re.sub(r"\s+", " ", unicodedata.normalize("NFKC", format_theme_item_summary(it)).strip().lower()) not in norm_excl
+            )
+        ]
+        if not items:
+            return "", 0, len(all_items), ""
+    else:
+        items = all_items
+
     total = len(items)
     sig = hashlib.sha256("\n".join(items).encode("utf-8")).hexdigest()
     state = _load_theme_state(app_dir)
@@ -593,10 +848,15 @@ def advance_ai_theme_from_box(
     raw_theme_text: str,
     state_key: str = "default",
     app_dir: str | None = None,
+    excluded_themes: set[str] | None = None,
 ) -> str:
     """投稿成功後などにテーマ欄ローテーションの順番を1つ次へ進める。"""
     selected, _, _, _ = get_next_ai_theme_from_box(
-        raw_theme_text, state_key=state_key, app_dir=app_dir, advance=True
+        raw_theme_text,
+        state_key=state_key,
+        app_dir=app_dir,
+        advance=True,
+        excluded_themes=excluded_themes,
     )
     return selected
 
@@ -858,22 +1118,58 @@ def build_tweet_generation_prompts(
         elif main_prompt_val:
             main_prompt_val = f"{main_prompt_val}\n{budget_note}"
 
-    ordered_fields = [
-        ("導入文", intro_val),
-        ("あなたの役割", role_val),
-        ("キャラ設定", str(st.get("ai_persona") or "").strip()),
-        ("ターゲット層", str(st.get("ai_target_audience") or "").strip()),
-        ("ポストの目的", str(st.get("ai_post_purpose") or "").strip()),
-        ("アカウント知識DB", knowledge_val),
-        ("投稿テーマ（切り口）", post_theme_for_ai.strip()),
-        ("具体的なCTA（行動喚起）", str(st.get("ai_post_goal") or "").strip()),
-        ("口調・文体ルール", str(st.get("ai_tone_rules") or "").strip()),
-        ("今回のポスト条件・依頼内容", post_conditions_for_ai.strip()),
-        ("ポスト作成指示", main_prompt_val),
-        ("作成方針（自動選定）", str(st.get("ai_creation_policy") or "").strip()),
-        ("NGルール", ng_val),
-        ("出力ルール", output_rules_val),
-    ]
+    custom_rows = st.get("_custom_profile_rows")
+    if isinstance(custom_rows, list) and custom_rows:
+        ordered_fields = []
+        replaced_theme_done = False
+        replaced_cond_done = False
+        replaced_main_done = False
+        replaced_out_done = False
+        for c_item in custom_rows:
+            c_lbl = str(c_item.get("label") or "").strip()
+            if not c_lbl:
+                continue
+            c_val = str(c_item.get("value") or "").strip()
+            norm_c_lbl = unicodedata.normalize("NFKC", c_lbl).lstrip("#").strip()
+            norm_no_num = re.sub(r"^\d+[\.．\s]*", "", norm_c_lbl).strip()
+            if any(k in norm_no_num for k in ("投稿テーマ", "テーマ・カテゴリー")):
+                c_val = post_theme_for_ai.strip()
+                replaced_theme_done = True
+            elif any(k in norm_no_num for k in ("今回のポスト条件", "依頼内容")):
+                c_val = post_conditions_for_ai.strip()
+                replaced_cond_done = True
+            elif any(k in norm_no_num for k in ("ポスト作成指示", "投稿作成ルール", "プロンプト")):
+                c_val = main_prompt_val
+                replaced_main_done = True
+            elif "出力ルール" in norm_no_num:
+                c_val = output_rules_val
+                replaced_out_done = True
+            ordered_fields.append((c_lbl, c_val))
+        if not replaced_theme_done and post_theme_for_ai.strip():
+            ordered_fields.append(("投稿テーマ（切り口）", post_theme_for_ai.strip()))
+        if not replaced_cond_done and post_conditions_for_ai.strip():
+            ordered_fields.append(("今回のポスト条件・依頼内容", post_conditions_for_ai.strip()))
+        if not replaced_main_done and main_prompt_val:
+            ordered_fields.append(("ポスト作成指示", main_prompt_val))
+        if not replaced_out_done and output_rules_val:
+            ordered_fields.append(("出力ルール", output_rules_val))
+    else:
+        ordered_fields = [
+            ("導入文", intro_val),
+            ("あなたの役割", role_val),
+            ("キャラ設定", str(st.get("ai_persona") or "").strip()),
+            ("ターゲット層", str(st.get("ai_target_audience") or "").strip()),
+            ("ポストの目的", str(st.get("ai_post_purpose") or "").strip()),
+            ("アカウント知識DB", knowledge_val),
+            ("投稿テーマ（切り口）", post_theme_for_ai.strip()),
+            ("具体的なCTA（行動喚起）", str(st.get("ai_post_goal") or "").strip()),
+            ("口調・文体ルール", str(st.get("ai_tone_rules") or "").strip()),
+            ("今回のポスト条件・依頼内容", post_conditions_for_ai.strip()),
+            ("ポスト作成指示", main_prompt_val),
+            ("作成方針（自動選定）", str(st.get("ai_creation_policy") or "").strip()),
+            ("NGルール", ng_val),
+            ("出力ルール", output_rules_val),
+        ]
 
     def _strip_redundant_heading(lbl: str, text: str) -> str:
         s = str(text or "").strip()
@@ -937,8 +1233,45 @@ def _strip_matching_outer_quotes(txt: str) -> str:
     return s
 
 
-class AIRefusalError(RuntimeError):
+class AISkipError(RuntimeError):
+    """ポリシー拒否・NG語句検出・生成不可などにより投稿をスキップすべき場合の例外"""
+    def __init__(
+        self,
+        message: str,
+        reason: str = "skipped",
+        engine: str = "",
+        matched_ng_words: list[str] | None = None,
+        output_preview: str = "",
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.engine = engine
+        self.matched_ng_words = list(matched_ng_words or [])
+        self.output_preview = output_preview
+
+
+class AIRefusalError(AISkipError):
     """AIが安全性・コンテンツポリシー等を理由に生成を拒否した場合の例外"""
+    def __init__(self, message: str, engine: str = "", output_preview: str = ""):
+        super().__init__(message, reason="policy_refusal", engine=engine, output_preview=output_preview)
+
+
+class AINGWordError(AISkipError):
+    """AIの出力文章にExcel登録済みのNG語句が含まれていた場合の例外"""
+    def __init__(
+        self,
+        message: str,
+        matched_ng_words: list[str] | None = None,
+        engine: str = "",
+        output_preview: str = "",
+    ):
+        super().__init__(
+            message,
+            reason="ng_word",
+            engine=engine,
+            matched_ng_words=matched_ng_words,
+            output_preview=output_preview,
+        )
 
 
 def is_ai_refusal_response(text: str) -> bool:
@@ -1366,6 +1699,85 @@ def _call_deepai_http(api_key: str, custom_url: str, sys_prompt: str, user_promp
     if not out:
         raise RuntimeError(f"DeepAI error: {data}")
     return clean_generated_post(out)
+
+
+def _call_pollinations_http(api_key: str, custom_url: str, model: str, sys_prompt: str, user_prompt: str) -> str:
+    chosen_model = model or DEFAULT_MODELS.get("pollinations", "openai")
+    if custom_url:
+        return _call_openai_compatible(custom_url, api_key, chosen_model, sys_prompt, user_prompt)
+
+    messages = []
+    if str(sys_prompt or "").strip():
+        messages.append({"role": "system", "content": sys_prompt})
+    messages.append({"role": "user", "content": user_prompt})
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    last_err: Exception | None = None
+    # 1. OpenAI互換エンドポイント
+    for endpoint in ("https://text.pollinations.ai/openai", "https://gen.pollinations.ai/v1/chat/completions"):
+        try:
+            payload = {
+                "model": chosen_model,
+                "messages": messages,
+                "temperature": 0.85,
+                "seed": random.randint(1, 999999),
+            }
+            req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+                choices = data.get("choices") or []
+                content = choices[0].get("message", {}).get("content", "") if choices else (data.get("output") or raw)
+            except Exception:
+                content = raw
+            cleaned = clean_generated_post(content)
+            if cleaned:
+                return cleaned
+        except Exception as exc:
+            last_err = exc
+
+    # 2. シンプル POST / GET エンドポイント（ログイン・API不要）
+    try:
+        payload_simple = {
+            "messages": messages,
+            "model": chosen_model,
+            "seed": random.randint(1, 999999),
+            "private": True,
+        }
+        req2 = urllib.request.Request(
+            "https://text.pollinations.ai/",
+            data=json.dumps(payload_simple).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=45) as resp2:
+            raw2 = resp2.read().decode("utf-8", errors="replace")
+        cleaned2 = clean_generated_post(raw2)
+        if cleaned2:
+            return cleaned2
+    except Exception as exc:
+        last_err = exc
+
+    try:
+        combined = f"{sys_prompt}\n\n{user_prompt}" if str(sys_prompt or "").strip() else user_prompt
+        q = urllib.parse.quote(combined[:1800], safe="")
+        get_url = f"https://text.pollinations.ai/{q}?model={urllib.parse.quote(chosen_model)}&seed={random.randint(1, 999999)}"
+        req3 = urllib.request.Request(get_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req3, timeout=45) as resp3:
+            raw3 = resp3.read().decode("utf-8", errors="replace")
+        cleaned3 = clean_generated_post(raw3)
+        if cleaned3:
+            return cleaned3
+    except Exception as exc:
+        last_err = exc
+
+    raise RuntimeError(f"Pollinations error: {last_err}")
 
 
 def _build_prompt_anchor(combined_prompt: str) -> str:
@@ -2782,13 +3194,13 @@ def _generate_via_fixed_ai_window_impl(
                     if is_ai_refusal_response(cleaned):
                         if logger:
                             logger.warning(f"🚫 [AI生成拒否検知] {engine}: {cleaned[:80]}")
-                        raise AIRefusalError(f"{engine} が生成を拒否しました（ポリシー制限）: {cleaned[:80]}")
+                        raise AIRefusalError(f"{engine} が生成を拒否しました（ポリシー制限）: {cleaned[:80]}", engine=engine, output_preview=cleaned)
                     if logger:
                         logger.info(f"📥 [AI窓抽出] {engine}: {len(cleaned)}文字 -> {cleaned[:60]}...")
                     return cleaned
                 except Exception as exc:
                     last_err = exc
-                    if isinstance(exc, AIRefusalError) or os.path.exists(stop_flag_path):
+                    if isinstance(exc, AISkipError) or os.path.exists(stop_flag_path):
                         raise
                     if web_try + 1 < max_web_attempts:
                         if logger:
@@ -2889,7 +3301,16 @@ def _call_single_engine(
 
     if eng == "gemini":
         if api_key:
-            return _call_gemini_api(api_key, custom_url, chosen_model, sys_prompt, user_prompt)
+            try:
+                return _call_gemini_api(api_key, custom_url, chosen_model, sys_prompt, user_prompt)
+            except AISkipError:
+                raise
+            except Exception as gem_err:
+                if use_ai_window:
+                    if logger:
+                        logger.warning(f"⚠️ Gemini APIエラー ({gem_err}) -> AI専用ウィンドウのGemini Web版へ自動フォールバックします")
+                    return _generate_via_fixed_ai_window("gemini", custom_url, sys_prompt, user_prompt, app_dir=app_dir, logger=logger)
+                raise
         if use_ai_window:
             return _generate_via_fixed_ai_window(eng, custom_url, sys_prompt, user_prompt, app_dir=app_dir, logger=logger)
         raise RuntimeError("gemini の APIキーが未設定です（または AI専用ウィンドウ連携=1 にしてください）。")
@@ -2938,6 +3359,16 @@ def _call_single_engine(
             return _call_deepai_http(api_key, custom_url, sys_prompt, user_prompt)
         return _generate_via_fixed_ai_window(eng, custom_url, sys_prompt, user_prompt, app_dir=app_dir, logger=logger)
 
+    if eng == "pollinations":
+        return _call_pollinations_http(api_key, custom_url, chosen_model, sys_prompt, user_prompt)
+
+    if eng == "plai":
+        if custom_url and api_key:
+            return _call_openai_compatible(custom_url, api_key, chosen_model, sys_prompt, user_prompt)
+        if use_ai_window:
+            return _generate_via_fixed_ai_window(eng, custom_url, sys_prompt, user_prompt, app_dir=app_dir, logger=logger)
+        raise RuntimeError("plai は AI専用ウィンドウ連携=1 が必要です。")
+
     if eng in ("talkai", "copilot"):
         if custom_url and api_key and eng == "copilot":
             return _call_openai_compatible(custom_url, api_key, chosen_model, sys_prompt, user_prompt)
@@ -2967,6 +3398,8 @@ def _detect_engine_from_key_hint(token: str) -> str | None:
         return "claude"
     if s.startswith("sk-or-"):
         return "openrouter"
+    if s.startswith("sk-proj-"):
+        return "chatgpt"
     if s.startswith("xai-"):
         return "grok"
     if s.startswith("pplx-"):
@@ -2976,6 +3409,10 @@ def _detect_engine_from_key_hint(token: str) -> str | None:
         return "ollama"
     if "1234" in low:
         return "lmstudio"
+    if "pollinations.ai" in low:
+        return "pollinations"
+    if "plai.chat" in low:
+        return "plai"
     return None
 
 
@@ -2983,7 +3420,7 @@ def _parse_named_or_positional(raw_val: str, keep_empty_positional: bool = False
     """
     カンマ区切り入力を「エンジン名付き指定 (groq=... / groq:...)」と「順番指定リスト」に分離する。
     http:// や https:// などのURLや OpenRouterの :free スラッグを壊さないよう、
-    接頭辞が SUPPORTED_AI_ENGINES に完全一致する場合のみエンジン名指定として扱う。
+    接頭辞が ALL_RECOGNIZED_ENGINES に完全一致する場合のみエンジン名指定として扱う。
     """
     named: dict[str, list[str]] = {}
     positional: list[str] = []
@@ -2996,12 +3433,12 @@ def _parse_named_or_positional(raw_val: str, keep_empty_positional: bool = False
         matched_val = tok
         if "=" in tok:
             left, right = tok.split("=", 1)
-            if left.strip().lower() in SUPPORTED_AI_ENGINES:
+            if left.strip().lower() in ALL_RECOGNIZED_ENGINES:
                 matched_eng = left.strip().lower()
                 matched_val = right.strip()
         elif ":" in tok:
             left, right = tok.split(":", 1)
-            if left.strip().lower() in SUPPORTED_AI_ENGINES:
+            if left.strip().lower() in ALL_RECOGNIZED_ENGINES:
                 matched_eng = left.strip().lower()
                 matched_val = right.strip()
         if matched_eng:
@@ -3015,10 +3452,24 @@ def _parse_engine_list(raw_engine: str) -> list[str]:
     out = []
     for tok in _split_csv_tokens(raw_engine):
         eng = tok.lower()
-        if eng in SUPPORTED_AI_ENGINES and eng not in out:
+        if eng in ALL_RECOGNIZED_ENGINES and eng not in out:
             out.append(eng)
-    # エンジン空欄時はログイン不要サイトを優先順に設定
-    return out or ["duckai", "talkai", "deepai", "venice"]
+    # エンジン空欄時はグループ①（ログイン・API不要 7種）を順番通りに設定
+    return out or list(NO_LOGIN_AI_ENGINES)
+
+
+def _has_configured_api_for_engine(
+    eng: str,
+    named_apis: dict[str, list[str]],
+    pos_apis: list[str],
+) -> bool:
+    if eng in named_apis and any(str(v or "").strip() for v in named_apis[eng]):
+        return True
+    if any(_detect_engine_from_key_hint(k) == eng for k in pos_apis):
+        return True
+    if _resolve_api_key(eng, ""):
+        return True
+    return False
 
 
 def parse_fallback_candidates(
@@ -3030,8 +3481,13 @@ def parse_fallback_candidates(
     """
     AIフォールバック候補文字列を [(engine, model_override), ...] に解決する。
       - off / none / なし / 0 / 無効 -> [] (切替なし)
-      - 空欄 -> 自動切替候補リスト（APIキー設定済み -> ログイン不要サイト優先 -> ローカルLLM -> 要ログインWebサイト）
-      - 'duckai, talkai, gemini' -> 指定順リスト
+      - 空欄 -> 自動切替候補リスト（グループ① 7種 ➔ グループ② 13種のうち条件合致のみ）
+        ① ログイン・API不要グループ(7種):
+           duckai ➔ gemini ➔ venice ➔ plai ➔ deepai ➔ copilot ➔ pollinations
+        ② その他(13種 / APIキー設定済み・ローカル起動中・開いているタブのみ):
+           groq ➔ gemini ➔ chatgpt ➔ grok ➔ claude ➔ perplexity ➔ deepseek ➔
+           qwen ➔ mistral ➔ openrouter ➔ ollama ➔ lmstudio ➔ chrome_builtin
+      - 'duckai, gemini, venice' -> 指定順リスト
     """
     raw = str(fallback_spec or "").strip()
     low = raw.lower()
@@ -3045,43 +3501,70 @@ def parse_fallback_candidates(
             if "=" in t:
                 e_part, m_part = t.split("=", 1)
                 e_part = e_part.strip().lower()
-                if e_part in SUPPORTED_AI_ENGINES:
+                if e_part in ALL_RECOGNIZED_ENGINES:
                     items.append((e_part, m_part.strip()))
                     continue
             if ":" in t:
                 e_part, m_part = t.split(":", 1)
                 e_part = e_part.strip().lower()
-                if e_part in SUPPORTED_AI_ENGINES:
+                if e_part in ALL_RECOGNIZED_ENGINES:
                     items.append((e_part, m_part.strip()))
                     continue
             e_part = t.lower()
-            if e_part in SUPPORTED_AI_ENGINES:
+            if e_part in ALL_RECOGNIZED_ENGINES:
                 items.append((e_part, ""))
         return items
 
-    # 空欄 = 自動切替（1. APIキー設定済み -> 2. ログイン不要サイト優先 -> 3. ローカルLLM -> 4. 要ログインサイト）
-    candidates = []
+    candidates: list[tuple[str, str]] = []
+    added_engines: set[str] = set(primary_set)
     named_apis, pos_apis = _parse_named_or_positional(api_key_or_url)
-    for eng in ["groq", "gemini", "openrouter", "chatgpt", "deepseek", "grok", "claude", "mistral", "qwen", "perplexity"]:
-        if eng in primary_set:
+
+    # ① ログイン・API不要グループ（常時候補 7種）
+    for eng in NO_LOGIN_AI_ENGINES:
+        if eng in added_engines:
             continue
-        has_hint = any(_detect_engine_from_key_hint(k) == eng for k in pos_apis)
-        if eng in named_apis or has_hint or _resolve_api_key(eng, ""):
+        has_api = _has_configured_api_for_engine(eng, named_apis, pos_apis)
+        if eng in ("duckai", "deepai", "pollinations"):
             candidates.append((eng, ""))
+            added_engines.add(eng)
+        elif eng in ("gemini", "venice", "plai", "copilot"):
+            if use_ai_window or has_api:
+                candidates.append((eng, ""))
+                added_engines.add(eng)
 
-    for no_login_eng in ("duckai", "talkai", "deepai", "venice"):
-        if no_login_eng not in primary_set and (no_login_eng, "") not in candidates:
-            if no_login_eng == "duckai" or use_ai_window:
-                candidates.append((no_login_eng, ""))
+    # ② その他グループ（APIキー設定済み / ローカル起動中 / 開いているタブのみ対象・13種）
+    open_urls = _get_open_ai_window_urls() if use_ai_window else []
+    ai_win_alive = bool(open_urls) or (use_ai_window and is_ai_window_alive())
 
-    for local_eng in ("ollama", "lmstudio"):
-        if local_eng not in primary_set:
-            candidates.append((local_eng, ""))
+    for eng in CONDITIONAL_AI_ENGINES:
+        if eng in added_engines:
+            continue
+        if eng in ("ollama", "lmstudio"):
+            custom_u = ""
+            if eng in named_apis and named_apis[eng]:
+                _, custom_u = parse_api_key_and_url(named_apis[eng][0])
+            else:
+                for k in pos_apis:
+                    if _detect_engine_from_key_hint(k) == eng:
+                        _, custom_u = parse_api_key_and_url(k)
+                        break
+            if (eng in named_apis) or _is_local_llm_running(eng, custom_u):
+                candidates.append((eng, ""))
+                added_engines.add(eng)
+            continue
 
-    if use_ai_window:
-        for web_eng in ("gemini", "chatgpt", "grok", "claude", "copilot", "perplexity"):
-            if web_eng not in primary_set and (web_eng, "") not in candidates:
-                candidates.append((web_eng, ""))
+        if eng == "chrome_builtin":
+            if use_ai_window and ai_win_alive:
+                candidates.append((eng, ""))
+                added_engines.add(eng)
+            continue
+
+        has_api = _has_configured_api_for_engine(eng, named_apis, pos_apis)
+        has_open_tab = bool(use_ai_window and _is_engine_tab_open(eng, open_urls))
+        if has_api or has_open_tab:
+            candidates.append((eng, ""))
+            added_engines.add(eng)
+
     return candidates
 
 
@@ -3094,7 +3577,7 @@ def _build_attempt_plan(
 ) -> list[tuple[str, str, str]]:
     """
     カンマ区切りで複数指定されたエンジン・モデル・APIキー/URLおよびフォールバック候補を統合し、
-    [(engine, model, api_or_url), ...] の実行順序リストを返す。
+    [(engine, model, api_or_url), ...] の実行順序リストを返す（① ➔ ② 順）。
     """
     primary_engines = _parse_engine_list(primary_engine_raw)
     named_models, pos_models = _parse_named_or_positional(model_raw, keep_empty_positional=True)
@@ -3107,20 +3590,16 @@ def _build_attempt_plan(
         explicit_fallbacks = parse_fallback_candidates(fallback_spec, primary_engine_raw, api_key_or_url_raw, use_ai_window)
 
     def _pick_api_for_slot(eng: str, slot_idx: int) -> list[str]:
-        # 1) エンジン名付き指定 (例: gemini=AIza..., groq=gsk_...)
         if eng in named_apis and named_apis[eng]:
             return named_apis[eng]
-        # 2) キーのプレフィックス/URLから明確に対象エンジンが一致するものを優先
         hint_matches = [k for k in pos_apis if k and _detect_engine_from_key_hint(k) == eng]
         if hint_matches:
             return hint_matches
-        # 3) 位置合わせ (pos_apis[slot_idx]) — ただし別エンジン固有プレフィックスキーなら流用しない
         if slot_idx < len(pos_apis) and pos_apis[slot_idx]:
             cand_k = pos_apis[slot_idx]
             hint = _detect_engine_from_key_hint(cand_k)
             if hint is None or hint == eng:
                 return [cand_k]
-        # 4) 単一API入力時は先頭スロットのエンジンに渡す（他エンジン固有プレフィックスでない場合）
         if slot_idx == 0 and len(pos_apis) == 1 and pos_apis[0]:
             cand_k = pos_apis[0]
             hint = _detect_engine_from_key_hint(cand_k)
@@ -3142,7 +3621,6 @@ def _build_attempt_plan(
         if item not in plan:
             plan.append(item)
 
-    # ケース1: メインエンジンが1つだけで、複数モデルまたは複数APIキーがカンマ指定されている場合（同一エンジン内リトライ）
     if len(primary_engines) == 1 and not explicit_fallbacks:
         eng0 = primary_engines[0]
         mdls = named_models.get(eng0) or [m for m in pos_models if m] or [""]
@@ -3151,7 +3629,6 @@ def _build_attempt_plan(
             for a in apis:
                 _add_attempt(eng0, m, a)
     else:
-        # ケース2: 複数エンジン指定 (groq, gemini, duckai 等) と各スロットのモデル/APIを順番に対応付け
         for idx, eng in enumerate(primary_engines):
             mdls = _pick_model_for_slot(eng, idx)
             apis = _pick_api_for_slot(eng, idx)
@@ -3159,7 +3636,6 @@ def _build_attempt_plan(
                 for a in apis:
                     _add_attempt(eng, m, a)
 
-        # 明示的フォールバック候補の追加（未登録なら後続スロットのモデル/APIも参照）
         base_offset = len(primary_engines)
         for j, (fb_eng, fb_mdl) in enumerate(explicit_fallbacks):
             slot = base_offset + j
@@ -3168,7 +3644,7 @@ def _build_attempt_plan(
             for a in apis:
                 _add_attempt(fb_eng, mdl_val, a)
 
-    # 自動フォールバック追加（off でない限り、設定済み・自動利用可能な残りのAIエンジンを末尾に追加）
+    # 自動フォールバック追加（off でない限り、グループ① ➔ グループ② の残余候補を順番に追加）
     if not fallback_disabled:
         used_engines = {e for e, _, _ in plan}
         auto_tail = parse_fallback_candidates("", ",".join(used_engines), api_key_or_url_raw, use_ai_window)
@@ -3193,8 +3669,9 @@ def generate_ai_post(
     selected_theme_item: str | None = None,
 ) -> tuple[str, str]:
     """
-    設定されたAIエンジン（複数カンマ指定対応） + モデル + APIキー/URL + フォールバック候補を使って
-    Xポストを1件生成する。先頭のAIが失敗した場合は自動で次のAIへ切り替える。
+    設定されたAIエンジン（①グループ ➔ ②グループ）を使ってXポストを1件生成する。
+    ポリシー拒否・NG語句検出・未生成時は同一AIへの再試行（既定ON・3回）を行い、
+    それでも改善しない場合は次候補へ移行し、全滅時は AISkipError を送出する。
     戻り値: (generated_text, used_engine)
     """
     primary_engine_raw = str(ai_settings.get("ai_engine") or "duckai").strip()
@@ -3204,6 +3681,15 @@ def generate_ai_post(
     use_ai_window = raw_win not in ("0", "off", "false", "無効", "no")
     api_key_or_url_raw = str(ai_settings.get("ai_api_or_url") or "").strip()
     memo = str(ai_settings.get("memo") or "").strip()
+
+    ng_words_raw = str(ai_settings.get("ai_ng_words") or "").strip()
+    raw_retry_en = str(ai_settings.get("ai_same_retry_enabled") if ai_settings.get("ai_same_retry_enabled") is not None else "1").strip().lower()
+    same_retry_enabled = raw_retry_en not in ("0", "off", "false", "無効", "no")
+    try:
+        raw_cnt = int(float(str(ai_settings.get("ai_same_retry_count") or "3").strip()))
+    except Exception:
+        raw_cnt = 3
+    max_same_tries = max(1, min(10, raw_cnt)) if same_retry_enabled else 1
 
     resolved_tag = ""
     if selected_hashtag is not None:
@@ -3245,44 +3731,97 @@ def generate_ai_post(
     )
 
     stop_flag_path = os.path.join(app_dir or get_app_dir(), "stop_bot.flag")
-    errors = []
+    errors: list[str] = []
+    last_skip_exc: AISkipError | None = None
     attempt_idx = 0
     remaining = list(attempts)
     while remaining:
         eng, mdl, api_item = remaining.pop(0)
         if os.path.exists(stop_flag_path):
             raise RuntimeError("停止指示によりAI生成を中断しました。")
-        try:
-            if logger:
-                tag = "メイン" if attempt_idx == 0 else f"自動フォールバック#{attempt_idx}"
-                logger.info(f"🤖 [AI生成/{tag}] エンジン={eng} / モデル={mdl or '既定自動'} / AI専用窓={'ON' if use_ai_window else 'OFF'}")
-            attempt_idx += 1
-            txt = _call_single_engine(
-                eng, mdl, api_item, use_ai_window, sys_prompt, user_prompt, app_dir=app_dir, logger=logger
-            )
-            if txt:
+
+        tag = "メイン" if attempt_idx == 0 else f"自動フォールバック#{attempt_idx}"
+        attempt_idx += 1
+
+        engine_last_err: Exception | None = None
+        for same_try in range(1, max_same_tries + 1):
+            if os.path.exists(stop_flag_path):
+                raise RuntimeError("停止指示によりAI生成を中断しました。")
+            try:
+                if logger:
+                    retry_lbl = f" [同一AI {same_try}/{max_same_tries}回目]" if max_same_tries > 1 else ""
+                    logger.info(
+                        f"🤖 [AI生成/{tag}]{retry_lbl} エンジン={eng} / モデル={mdl or '既定自動'} / AI専用窓={'ON' if use_ai_window else 'OFF'}"
+                    )
+                txt = _call_single_engine(
+                    eng, mdl, api_item, use_ai_window, sys_prompt, user_prompt, app_dir=app_dir, logger=logger
+                )
+                if not txt or not txt.strip():
+                    raise RuntimeError(f"{eng} から空の応答が返りました。")
                 if is_search_or_loading_output(txt):
                     raise RuntimeError(f"{eng} がWeb検索・生成中の状態のため出力完了を確認できませんでした: {txt[:60]}")
                 if is_ai_refusal_response(txt):
-                    raise AIRefusalError(f"{eng} が生成を拒否しました（ポリシー制限）: {txt[:80]}")
-                if resolved_tag:
-                    txt = apply_hashtag_to_post(txt, resolved_tag)
-                if clean_id:
-                    save_ai_history_entry(clean_id, txt, eng, app_dir=app_dir)
-                return txt, eng
-        except Exception as e:
-            if os.path.exists(stop_flag_path):
-                raise RuntimeError("停止指示によりAI生成を中断しました。") from e
-            err_msg = f"{eng}: {e}"
-            errors.append(err_msg)
-            if isinstance(e, AIRefusalError):
-                # ポリシー拒否時は残り候補の無制限系エンジン（venice 等）を優先実行する
-                uncensored_pref = ("venice", "openrouter", "ollama", "lmstudio")
-                front = [it for it in remaining if it[0] in uncensored_pref]
-                rest = [it for it in remaining if it[0] not in uncensored_pref]
-                remaining = front + rest
-            if logger:
-                logger.warning(f"⚠️ AI生成失敗 ({err_msg}) -> 次のAI候補へ自動切替します")
+                    raise AIRefusalError(
+                        f"{eng} が生成を拒否しました（ポリシー制限）: {txt[:80]}",
+                        engine=eng,
+                        output_preview=txt,
+                    )
+                matched_ngs = find_ng_words_in_text(txt, ng_words_raw)
+                if matched_ngs:
+                    raise AINGWordError(
+                        f"{eng} の出力にNG語句が含まれました ({', '.join(matched_ngs)}): {txt[:80]}",
+                        matched_ng_words=matched_ngs,
+                        engine=eng,
+                        output_preview=txt,
+                    )
 
-    raise RuntimeError("すべてのAIエンジンで生成に失敗しました: " + " | ".join(errors[:5]))
+                final_txt = apply_hashtag_to_post(txt, resolved_tag) if resolved_tag else txt
+                if ng_words_raw:
+                    final_ngs = find_ng_words_in_text(final_txt, ng_words_raw)
+                    if final_ngs:
+                        raise AINGWordError(
+                            f"{eng} の出力にNG語句が含まれました ({', '.join(final_ngs)}): {final_txt[:80]}",
+                            matched_ng_words=final_ngs,
+                            engine=eng,
+                            output_preview=final_txt,
+                        )
+                if clean_id:
+                    save_ai_history_entry(clean_id, final_txt, eng, app_dir=app_dir)
+                return final_txt, eng
+            except Exception as e:
+                if os.path.exists(stop_flag_path):
+                    raise RuntimeError("停止指示によりAI生成を中断しました。") from e
+                engine_last_err = e
+                if isinstance(e, AISkipError):
+                    last_skip_exc = e
+
+                msg_low = str(e).lower()
+                is_config_err = any(
+                    kw in msg_low
+                    for kw in ("apiキーが未設定", "ai専用ウィンドウ連携=1 が必要", "未対応のaiエンジン")
+                )
+                if is_config_err:
+                    break
+
+                if same_try < max_same_tries:
+                    if logger:
+                        logger.warning(f"🔁 [同一AIリトライ {same_try}/{max_same_tries}] {eng}: {e} -> 同じAIへ再試行します")
+                    time.sleep(1.0)
+                    continue
+
+        if engine_last_err is not None:
+            err_msg = f"{eng}: {engine_last_err}"
+            errors.append(err_msg)
+            if logger:
+                if remaining:
+                    logger.warning(f"⚠️ AI生成失敗 ({err_msg}) -> 次のAI候補へ自動切替します")
+                else:
+                    logger.warning(f"⚠️ AI生成失敗 ({err_msg})")
+
+    if last_skip_exc is not None:
+        raise last_skip_exc
+    raise AISkipError(
+        "すべてのAIエンジンで生成に失敗しました: " + " | ".join(errors[:5]),
+        reason="generation_failed",
+    )
 

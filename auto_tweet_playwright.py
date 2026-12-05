@@ -190,7 +190,8 @@ def save_account_screenshot(page, account_name: str = "", label: str = "capture"
 
 switch_account_log(None)
 
-LEGACY_IGNORED_SHEETS = {"設定", "日常ツイート"}
+LEGACY_IGNORED_SHEETS = {"設定", "日常ツイート", "自動削除設定", "アカウント設定", "AI出力NG語句"}
+AUTO_DELETE_QUEUE_FILE = "auto_delete_queue.json"
 def normalize_text(val) -> str:
     if val is None:
         return ""
@@ -763,19 +764,204 @@ def check_suspension_or_lock(page):
 # ==========================================
 # テーマ別マルチシート読み込み＆ステータス更新
 # ==========================================
+def _parse_active_flag_bool(val, default: bool = True) -> bool:
+    raw = normalize_text(val).lower()
+    if not raw:
+        return default
+    if raw in ("無効", "停止", "off", "false", "0", "disable", "disabled", "×", "✕", "no"):
+        return False
+    if raw in ("有効", "稼働", "on", "true", "1", "enable", "enabled", "○", "◯", "yes"):
+        return True
+    return default
+
+
+def _parse_single_duration_seconds(token: str, default_unit: str = "分") -> int:
+    t = normalize_text(token).lower()
+    if not t:
+        return 0
+    m = re.search(r"(\d+(?:\.\d+)?)", t)
+    if not m:
+        return 0
+    num = float(m.group(1))
+    if "秒" in t or re.search(r"(?:s|sec|secs|second|seconds)\b", t):
+        mult = 1
+    elif "時" in t or re.search(r"(?:h|hr|hrs|hour|hours)\b", t):
+        mult = 3600
+    elif "分" in t or re.search(r"(?:m|min|mins|minute|minutes)\b", t):
+        mult = 60
+    else:
+        mult = 1 if default_unit == "秒" else (3600 if default_unit == "時間" else 60)
+    return max(0, int(round(num * mult)))
+
+
+def parse_skip_wait_seconds(wait_spec) -> tuple[int, int]:
+    """スキップ時待機時間（例: 0, "0.5", "10~30分", "5分", "30秒"）を (min_sec, max_sec) に変換（0秒待機対応）"""
+    if isinstance(wait_spec, (int, float)):
+        sec = max(0, int(round(float(wait_spec) * 60)))
+        return sec, sec
+    raw = normalize_text(wait_spec)
+    if not raw:
+        return 0, 0
+    if re.fullmatch(r"\d+(?:\.\d+)?", raw):
+        sec = max(0, int(round(float(raw) * 60)))
+        return sec, sec
+    parts = re.split(r"\s*[~〜～\-]\s*", raw)
+    if len(parts) >= 2:
+        low_tail = parts[1].lower()
+        def_unit = "秒" if "秒" in low_tail else ("時間" if "時" in low_tail else "分")
+        s1 = _parse_single_duration_seconds(parts[0], default_unit=def_unit)
+        s2 = _parse_single_duration_seconds(parts[1], default_unit=def_unit)
+        return min(s1, s2), max(s1, s2)
+    s = _parse_single_duration_seconds(raw, default_unit="分")
+    return s, s
+
+
+DEFAULT_AI_NG_WORDS_LIST = [
+    "この投稿者に向けて",
+    "作成することはできません",
+    "できかねます",
+    "成人確認を徹底し",
+    "法令順守について事実だけを明示",
+    "お答えできません",
+    "控えさせていただきます",
+    "ポリシーに反する",
+    "ガイドラインに違反",
+    "I cannot create",
+    "I'm sorry, but",
+]
+
+
+def load_account_runtime_settings(excel_path: str) -> tuple[dict, bool]:
+    """
+    「アカウント設定」シートを読み込む。
+    戻り値: (settings_dict, has_sheet_bool)
+    """
+    defaults = {
+        "show_browser": 1,
+        "concurrent_guard": 1,
+        "stealth_env": 1,
+        "startup_warmup": 1,
+        "idle_warmup": 1,
+        "ai_same_retry_enabled": 1,
+        "ai_same_retry_count": 3,
+        "ai_skip_wait_min": 0.0,
+        "ai_skip_wait_max": 0.0,
+        "ai_skip_db_enabled": 0,
+        "ai_ng_check_enabled": 1,
+    }
+    if not excel_path or not os.path.exists(excel_path):
+        return defaults, False
+    try:
+        wb = openpyxl.load_workbook(excel_path, data_only=True)
+        if "アカウント設定" not in wb.sheetnames:
+            return defaults, False
+        ws = wb["アカウント設定"]
+
+        def _parse_flag(val, fallback: int) -> int:
+            s = normalize_text(val).lower()
+            if not s:
+                return fallback
+            if s.startswith("0") or s in ("off", "false", "無効", "no", "しない"):
+                return 0
+            if s.startswith("1") or s in ("on", "true", "有効", "yes", "する"):
+                return 1
+            return fallback
+
+        def _parse_num(val, fallback: float, min_val: float = 0.0) -> float:
+            s = normalize_text(val)
+            m = re.search(r"(\d+(?:\.\d+)?)", s)
+            if not m:
+                return fallback
+            return max(min_val, float(m.group(1)))
+
+        for r in range(1, ws.max_row + 1):
+            label = normalize_text(ws.cell(r, 1).value)
+            if not label:
+                continue
+            val = ws.cell(r, 2).value
+            if "画面表示" in label:
+                defaults["show_browser"] = _parse_flag(val, 1)
+            elif "同時稼働ガード" in label:
+                defaults["concurrent_guard"] = _parse_flag(val, 1)
+            elif "ステルス" in label or "環境整合" in label:
+                defaults["stealth_env"] = _parse_flag(val, 1)
+            elif "起動時ウォームアップ" in label:
+                defaults["startup_warmup"] = _parse_flag(val, 1)
+            elif "待機中ウォームアップ" in label:
+                defaults["idle_warmup"] = _parse_flag(val, 1)
+            elif "同一AI再試行回数" in label:
+                defaults["ai_same_retry_count"] = max(1, min(10, int(round(_parse_num(val, 3.0, 1.0)))))
+            elif "同一AI再試行" in label or "生成不可時" in label:
+                defaults["ai_same_retry_enabled"] = _parse_flag(val, 1)
+            elif "スキップ時待機時間最小" in label:
+                defaults["ai_skip_wait_min"] = _parse_num(val, 0.0, 0.0)
+            elif "スキップ時待機時間最大" in label:
+                defaults["ai_skip_wait_max"] = _parse_num(val, 0.0, 0.0)
+            elif "スキップ時DB登録" in label:
+                defaults["ai_skip_db_enabled"] = _parse_flag(val, 0)
+            elif "AI出力NG語句チェック" in label or "NG語句チェック" in label:
+                defaults["ai_ng_check_enabled"] = _parse_flag(val, 1)
+
+        if defaults["ai_skip_wait_max"] < defaults["ai_skip_wait_min"]:
+            defaults["ai_skip_wait_max"] = defaults["ai_skip_wait_min"]
+        return defaults, True
+    except Exception:
+        return defaults, False
+
+
+def load_ai_ng_words_from_excel(excel_path: str) -> tuple[list[str], bool]:
+    """
+    「AI出力NG語句」シートから有効(1=ON)なNG語句リストを読み込む。
+    戻り値: (enabled_words, has_sheet_bool)
+    """
+    if not excel_path or not os.path.exists(excel_path):
+        return list(DEFAULT_AI_NG_WORDS_LIST), False
+    try:
+        wb = openpyxl.load_workbook(excel_path, data_only=True)
+        if "AI出力NG語句" not in wb.sheetnames:
+            return list(DEFAULT_AI_NG_WORDS_LIST), False
+        ws = wb["AI出力NG語句"]
+        words: list[str] = []
+        seen: set[str] = set()
+        for r in range(2, ws.max_row + 1):
+            w = str(ws.cell(r, 1).value or "").strip()
+            if not w:
+                continue
+            raw_en = normalize_text(ws.cell(r, 2).value).lower()
+            is_on = not (raw_en.startswith("0") or raw_en in ("off", "false", "無効", "no"))
+            if is_on and w.lower() not in seen:
+                seen.add(w.lower())
+                words.append(w)
+        return words, True
+    except Exception:
+        return list(DEFAULT_AI_NG_WORDS_LIST), False
+
+
 def _detect_sheet_layout(ws, sheet_name: str = ""):
     """
     通常テーマシート（1〜2行目テーマ設定 + 4行目ヘッダー）
-    AIポストシート（1〜2行目基本設定 + 3〜4行目AIエンジン設定 + 6行目プロンプト一覧）
+    AIポストシート（1〜2行目基本設定 + 3〜4行目AIエンジン設定 + 下段プロンプト一覧）
     旧シート（1行目ヘッダー）をすべて判別する
     """
     a1 = normalize_text(ws.cell(1, 1).value)
     b1 = normalize_text(ws.cell(1, 2).value)
     c1 = normalize_text(ws.cell(1, 3).value)
-    a3 = normalize_text(ws.cell(3, 1).value)
     sname_low = normalize_text(sheet_name or getattr(ws, "title", "")).lower()
 
-    is_ai = ("AIエンジン" in a3) or sname_low.startswith("aiポスト") or sname_low == "ai"
+    eng_hdr_r = None
+    for rr in range(1, min(ws.max_row, 12) + 1):
+        if "AIエンジン" in normalize_text(ws.cell(rr, 1).value):
+            eng_hdr_r = rr
+            break
+
+    is_non_post_sheet = ("自動削除" in sname_low) or ("アカウント設定" in sname_low) or ("ng語句" in sname_low)
+    is_ai = (not is_non_post_sheet) and (
+        (eng_hdr_r is not None)
+        or any("プロンプト項目" in normalize_text(ws.cell(rr, 1).value) for rr in range(1, min(ws.max_row, 14) + 1))
+        or sname_low.startswith("aiポスト")
+        or sname_low == "ai"
+        or ("ai" in sname_low)
+    )
     has_theme_banner = ("実行時間" in a1) and ("曜日" in b1 or "間隔" in c1)
 
     settings = {
@@ -792,27 +978,66 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
         "ai_window_link": "1",
         "ai_api_or_url": "",
         "ai_hashtags": "",
+        "ai_same_retry_enabled": "1",
+        "ai_ng_words": "",
+        "ai_same_retry_count": "3",
+        "ai_skip_wait_range": "0",
+        "ai_skip_wait_min": "0",
+        "ai_skip_wait_max": "0",
+        "ai_skip_db_enabled": "0",
+        "ai_ng_check_enabled": "1",
     }
 
     if has_theme_banner:
-        settings["time_range"] = normalize_text(ws.cell(2, 1).value) or "0:00-0:00"
-        settings["weekdays"] = normalize_text(ws.cell(2, 2).value) or "毎日"
-        iv_min, iv_max = parse_interval_seconds(ws.cell(2, 3).value)
+        col_map: dict[str, int] = {}
+        for col_i in range(1, min(ws.max_column, 10) + 1):
+            hdr_t = normalize_text(ws.cell(1, col_i).value).lower()
+            if not hdr_t:
+                continue
+            if "実行時間" in hdr_t:
+                col_map["time_range"] = col_i
+            elif "曜日" in hdr_t:
+                col_map["weekdays"] = col_i
+            elif "間隔" in hdr_t:
+                col_map["interval"] = col_i
+            elif "モード" in hdr_t or hdr_t == "mode":
+                col_map["mode"] = col_i
+            elif "有効" in hdr_t or "状態" in hdr_t or hdr_t == "active":
+                col_map["active"] = col_i
+            elif "メモ" in hdr_t or hdr_t == "memo":
+                col_map["memo"] = col_i
+
+        settings["time_range"] = normalize_text(ws.cell(2, col_map.get("time_range", 1)).value) or "0:00-0:00"
+        settings["weekdays"] = normalize_text(ws.cell(2, col_map.get("weekdays", 2)).value) or "毎日"
+        iv_min, iv_max = parse_interval_seconds(ws.cell(2, col_map.get("interval", 3)).value)
         settings["min_interval"] = iv_min
         settings["max_interval"] = iv_max
-        d1 = normalize_text(ws.cell(1, 4).value)
-        if "有効" in d1:
-            settings["enabled"] = parse_theme_active(ws.cell(2, 4).value)
-            settings["memo"] = str(ws.cell(2, 5).value or "").strip()
-            settings["mode"] = 1
-        else:
-            settings["mode"] = parse_post_mode(ws.cell(2, 4).value)
-            settings["enabled"] = parse_theme_active(ws.cell(2, 5).value)
-            settings["memo"] = str(ws.cell(2, 6).value or "").strip()
+
+        act_col = col_map.get("active")
+        mode_col = col_map.get("mode")
+        memo_col = col_map.get("memo")
+        if act_col is None:
+            d2_low = normalize_text(ws.cell(2, 4).value).lower()
+            if d2_low in ("有効", "無効", "停止", "on", "off", "1", "0", "true", "false"):
+                act_col = 4
+                if memo_col is None:
+                    memo_col = 5
+            else:
+                act_col = 5
+                if mode_col is None:
+                    mode_col = 4
+                if memo_col is None:
+                    memo_col = 6
+
+        if mode_col is not None:
+            settings["mode"] = parse_post_mode(ws.cell(2, mode_col).value)
+        settings["enabled"] = _parse_active_flag_bool(ws.cell(2, act_col).value, default=True)
+        if memo_col is not None:
+            settings["memo"] = str(ws.cell(2, memo_col).value or "").strip()
 
     header_row = None
     scan_start = (5 if is_ai else 3) if has_theme_banner else 1
-    scan_end = min(35, max(ws.max_row, 25))
+    scan_end = min(45, max(ws.max_row, 25))
     header_keywords = (
         "ツイート文章",
         "ポスト文章",
@@ -835,18 +1060,47 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
             break
 
     if header_row is None:
-        header_row = (22 if is_ai else 4) if has_theme_banner else 1
+        header_row = (24 if is_ai else 4) if has_theme_banner else 1
 
-    if is_ai and "AIエンジン" in a3:
-        eng = normalize_text(ws.cell(4, 1).value).lower()
-        if eng:
-            settings["ai_engine"] = eng
-        settings["ai_model"] = str(ws.cell(4, 2).value or "").strip()
-        settings["ai_fallback"] = str(ws.cell(4, 3).value or "").strip()
-        raw_win = normalize_text(ws.cell(4, 4).value).lower()
-        settings["ai_window_link"] = "0" if raw_win in ("0", "off", "false", "無効", "no") else "1"
-        settings["ai_api_or_url"] = str(ws.cell(4, 5).value or "").strip()
-        settings["ai_hashtags"] = str(ws.cell(4, 6).value or "").strip()
+    if is_ai:
+        if eng_hdr_r is not None and eng_hdr_r + 1 <= ws.max_row:
+            ev_r = eng_hdr_r + 1
+            eng = normalize_text(ws.cell(ev_r, 1).value).lower()
+            if eng:
+                settings["ai_engine"] = eng
+            settings["ai_model"] = str(ws.cell(ev_r, 2).value or "").strip()
+            settings["ai_fallback"] = str(ws.cell(ev_r, 3).value or "").strip()
+            raw_win = normalize_text(ws.cell(ev_r, 4).value).lower()
+            settings["ai_window_link"] = "0" if raw_win in ("0", "off", "false", "無効", "no") else "1"
+            settings["ai_api_or_url"] = str(ws.cell(ev_r, 5).value or "").strip()
+            settings["ai_hashtags"] = str(ws.cell(ev_r, 6).value or "").strip()
+
+        for ctrl_r in range(3, min(10, ws.max_row + 1)):
+            joined_hdr = " ".join(normalize_text(ws.cell(ctrl_r, c).value) for c in range(1, 7))
+            if ("NG語句" in joined_hdr) or ("同一AIリトライ" in joined_hdr) or ("スキップ時待機時間" in joined_hdr) or ("スキップ時DB" in joined_hdr):
+                val_r = ctrl_r + 1
+                if val_r <= ws.max_row:
+                    raw_re = normalize_text(ws.cell(val_r, 1).value).lower()
+                    if raw_re in ("0", "off", "false", "無効", "no"):
+                        settings["ai_same_retry_enabled"] = "0"
+                    elif raw_re:
+                        settings["ai_same_retry_enabled"] = "1"
+                    settings["ai_ng_words"] = str(ws.cell(val_r, 2).value or "").strip()
+                    raw_cnt = normalize_text(ws.cell(val_r, 3).value)
+                    if raw_cnt:
+                        try:
+                            settings["ai_same_retry_count"] = str(max(1, min(10, int(float(raw_cnt)))))
+                        except Exception:
+                            settings["ai_same_retry_count"] = "3"
+                    raw_wait = str(ws.cell(val_r, 4).value or "").strip()
+                    if raw_wait:
+                        settings["ai_skip_wait_range"] = raw_wait
+                    raw_db = normalize_text(ws.cell(val_r, 5).value).lower()
+                    if raw_db in ("0", "off", "false", "無効", "no"):
+                        settings["ai_skip_db_enabled"] = "0"
+                    elif raw_db:
+                        settings["ai_skip_db_enabled"] = "1"
+                break
 
         ai_lbl_map = {
             # 新14項目 (導入文〜出力ルール)
@@ -868,6 +1122,7 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
             "ポストの目的": "ai_post_purpose",
             "05. アカウント知識DB": "ai_knowledge",
             "05 アカウント知識DB": "ai_knowledge",
+            "アカウント知識db": "ai_knowledge",
             "アカウント知識DB": "ai_knowledge",
             "06. 投稿テーマ(切り口)": "ai_post_theme",
             "06 投稿テーマ(切り口)": "ai_post_theme",
@@ -929,51 +1184,49 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
             "15. 出力ルール": "ai_output_rules",
             "ハッシュタグ": "ai_hashtags",
             "固定ハッシュタグ": "ai_hashtags",
+            "NG語句": "ai_ng_words",
+            "ng語句": "ai_ng_words",
         }
-        profile_scan_end = min(ws.max_row, max(header_row - 1, 6), 30)
-        legacy_extras: dict[str, str] = {}
-        for pr in range(6, profile_scan_end + 1):
-            p_lbl = normalize_text(ws.cell(pr, 1).value).lstrip("#").strip()
+        profile_scan_start = 6
+        for pr_hdr in range(4, min(header_row, 15)):
+            if "プロンプト項目" in normalize_text(ws.cell(pr_hdr, 1).value):
+                profile_scan_start = pr_hdr + 1
+                break
+        profile_scan_end = min(ws.max_row, max(header_row - 1, profile_scan_start), 45)
+        captured_rows: list[dict] = []
+        for pr in range(profile_scan_start, profile_scan_end + 1):
+            raw_col_a = str(ws.cell(pr, 1).value or "").strip()
+            p_lbl = normalize_text(raw_col_a).lstrip("#").strip()
             if not p_lbl:
+                continue
+            if ("プロンプト項目" in p_lbl) or ("同一AIリトライ" in p_lbl) or ("利用可能" in p_lbl) or p_lbl.startswith("【①") or p_lbl.startswith("【ログイン"):
                 continue
             p_lbl_sp = re.sub(r"\s+", " ", p_lbl)
             target_key = ai_lbl_map.get(p_lbl) or ai_lbl_map.get(p_lbl_sp)
             if not target_key:
                 stripped = re.sub(r"^\d+[\.．\s]*", "", p_lbl_sp).strip()
                 target_key = ai_lbl_map.get(stripped)
-            if target_key:
-                val_s = str(ws.cell(pr, 2).value or "").strip()
-                if target_key.startswith("_legacy_"):
-                    legacy_extras[target_key] = val_s
-                else:
-                    settings[target_key] = val_s
+            val_s = str(ws.cell(pr, 2).value or "").strip()
+            if target_key or (val_s and not p_lbl.startswith("※")):
+                captured_rows.append({"label": raw_col_a, "value": val_s})
+            if target_key and not target_key.startswith("_legacy_"):
+                settings[target_key] = val_s
 
-        def _merge_legacy(dest_k: str, ext_v: str, tag: str = ""):
-            ev = str(ext_v or "").strip()
-            if not ev:
-                return
-            cur_v = str(settings.get(dest_k) or "").strip()
-            if ev in cur_v:
-                return
-            blk = f"{tag}\n{ev}".strip() if tag else ev
-            settings[dest_k] = f"{cur_v}\n\n{blk}".strip() if cur_v else blk
-
-        _merge_legacy("ai_knowledge", legacy_extras.get("_legacy_ai_usp", ""), "[強み・USP]")
-        _merge_legacy("ai_post_conditions", legacy_extras.get("_legacy_ai_post_angle", ""))
-        _merge_legacy("ai_ng_rules", legacy_extras.get("_legacy_ai_accuracy", ""))
-        old_ex_default = (
-            "例1: 朝のたった5分で今日やることを3つだけ書き出すようにしたら、1日の焦りが驚くほど減りました。全部完璧にやろうとしない方が案外うまくいきますよね✨\n"
-            "例2: 「あとでやろう」はだいたい忘れるので、2分で終わることはその場で片付けるようにしています。小さなストレスが溜まらなくておすすめです。"
-        )
-        ex_v = str(legacy_extras.get("_legacy_ai_examples", "") or "").strip()
-        if ex_v and normalize_text(ex_v) != normalize_text(old_ex_default):
-            _merge_legacy("ai_tone_rules", ex_v, "[お手本サンプル]")
+        std_14 = {
+            "導入文", "あなたの役割", "キャラ設定", "ターゲット層", "ポストの目的", "アカウント知識DB",
+            "投稿テーマ(切り口)", "具体的なCTA(行動喚起)", "口調・文体ルール", "今回のポスト条件・依頼内容",
+            "ポスト作成指示", "作成方針(自動選定)", "NGルール", "出力ルール",
+        }
+        norm_caps = [normalize_text(x["label"]).lstrip("#").strip() for x in captured_rows]
+        if norm_caps and (len(captured_rows) != 14 or any(l not in std_14 for l in norm_caps)):
+            settings["_custom_profile_rows"] = captured_rows
 
     text_col = 2
     post_time_col = 3 if (has_theme_banner or is_ai) else None
     img_col = 4 if (has_theme_banner or is_ai) else 3
     status_col = 5 if (has_theme_banner or is_ai) else 4
     date_col = 6 if (has_theme_banner or is_ai) else 5
+    delete_time_col = 7 if (has_theme_banner and not is_ai) else None
 
     for c in range(1, ws.max_column + 1):
         h = normalize_text(ws.cell(header_row, c).value).lower()
@@ -987,6 +1240,8 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
             status_col = c
         elif h in ("投稿日時", "posted_at", "最終生成日時"):
             date_col = c
+        elif "削除時間" in h or h in ("delete_time", "auto_delete"):
+            delete_time_col = c
 
     return {
         "is_ai": is_ai,
@@ -998,6 +1253,7 @@ def _detect_sheet_layout(ws, sheet_name: str = ""):
         "img_col": img_col,
         "status_col": status_col,
         "date_col": date_col,
+        "delete_time_col": delete_time_col,
     }
 
 
@@ -1035,6 +1291,8 @@ def load_theme_sheets(excel_path: str, handle: str = "", now_dt: datetime | None
         now_dt = datetime.now()
 
     try:
+        acc_runtime_cfg, has_acc_settings_sheet = load_account_runtime_settings(excel_path)
+        sheet_ng_words_list, has_ng_words_sheet = load_ai_ng_words_from_excel(excel_path)
         wb = openpyxl.load_workbook(excel_path, data_only=True)
         for sheet_name in wb.sheetnames:
             if sheet_name in LEGACY_IGNORED_SHEETS:
@@ -1043,6 +1301,34 @@ def load_theme_sheets(excel_path: str, handle: str = "", now_dt: datetime | None
             layout = _detect_sheet_layout(ws, sheet_name=sheet_name)
             st = layout["settings"]
             is_ai = layout["is_ai"]
+            if is_ai:
+                if has_acc_settings_sheet:
+                    st["ai_same_retry_enabled"] = str(acc_runtime_cfg["ai_same_retry_enabled"])
+                    st["ai_same_retry_count"] = str(acc_runtime_cfg["ai_same_retry_count"])
+                    st["ai_skip_wait_min"] = str(acc_runtime_cfg["ai_skip_wait_min"])
+                    st["ai_skip_wait_max"] = str(acc_runtime_cfg["ai_skip_wait_max"])
+                    st["ai_skip_wait_range"] = f"{acc_runtime_cfg['ai_skip_wait_min']}~{acc_runtime_cfg['ai_skip_wait_max']}分"
+                    st["ai_skip_db_enabled"] = str(acc_runtime_cfg["ai_skip_db_enabled"])
+                    st["ai_ng_check_enabled"] = str(acc_runtime_cfg["ai_ng_check_enabled"])
+                ng_check_on = str(st.get("ai_ng_check_enabled", "1")).strip() != "0"
+                if not ng_check_on:
+                    st["ai_ng_words"] = ""
+                else:
+                    merged_ngs: list[str] = []
+                    seen_ng: set[str] = set()
+                    for w in (sheet_ng_words_list if has_ng_words_sheet else DEFAULT_AI_NG_WORDS_LIST):
+                        wl = w.strip()
+                        if wl and wl.lower() not in seen_ng:
+                            seen_ng.add(wl.lower())
+                            merged_ngs.append(wl)
+                    legacy_ng_raw = str(st.get("ai_ng_words") or "").strip()
+                    if legacy_ng_raw:
+                        for w in re.split(r"[,、\n;；]+", legacy_ng_raw):
+                            wl = w.strip()
+                            if wl and wl.lower() not in seen_ng:
+                                seen_ng.add(wl.lower())
+                                merged_ngs.append(wl)
+                    st["ai_ng_words"] = ",".join(merged_ngs)
 
             header_row = layout["header_row"]
             text_col = layout["text_col"]
@@ -1050,6 +1336,7 @@ def load_theme_sheets(excel_path: str, handle: str = "", now_dt: datetime | None
             img_col = layout["img_col"]
             status_col = layout["status_col"]
             date_col = layout["date_col"]
+            delete_time_col = layout.get("delete_time_col")
 
             total_count = 0
             unposted_tweets = []
@@ -1074,6 +1361,8 @@ def load_theme_sheets(excel_path: str, handle: str = "", now_dt: datetime | None
                 raw_pt = ws.cell(r, post_time_col).value if post_time_col else ""
                 pt_str = normalize_text(raw_pt)
                 raw_img = ws.cell(r, img_col).value if img_col else ""
+                raw_del = ws.cell(r, delete_time_col).value if delete_time_col else ""
+                del_str = normalize_text(raw_del)
 
                 raw_dt = ws.cell(r, date_col).value if date_col else ""
                 item = {
@@ -1082,6 +1371,7 @@ def load_theme_sheets(excel_path: str, handle: str = "", now_dt: datetime | None
                     "post_time": pt_str,
                     "raw_img": str(raw_img or "").strip(),
                     "posted_at": str(raw_dt or "").strip(),
+                    "delete_time": del_str,
                     "status_col": status_col,
                     "date_col": date_col,
                 }
@@ -1102,6 +1392,7 @@ def load_theme_sheets(excel_path: str, handle: str = "", now_dt: datetime | None
                     "post_time": "",
                     "raw_img": "",
                     "posted_at": "",
+                    "delete_time": "",
                     "status_col": status_col,
                     "date_col": date_col,
                 }
@@ -1308,10 +1599,58 @@ def check_for_errors_or_duplicates(page):
     return None
 
 
-def execute_single_post_attempt(page, text_to_send, image_path, account_name: str = ""):
+def _extract_rest_id_from_create_tweet_payload(obj) -> str:
+    if isinstance(obj, dict):
+        if "create_tweet" in obj and isinstance(obj["create_tweet"], dict):
+            res = _extract_rest_id_from_create_tweet_payload(obj["create_tweet"])
+            if res:
+                return res
+        if "tweet_results" in obj and isinstance(obj["tweet_results"], dict):
+            res = _extract_rest_id_from_create_tweet_payload(obj["tweet_results"])
+            if res:
+                return res
+        rid = obj.get("rest_id")
+        if isinstance(rid, str) and rid.isdigit():
+            return rid
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                res = _extract_rest_id_from_create_tweet_payload(v)
+                if res:
+                    return res
+    elif isinstance(obj, list):
+        for item in obj:
+            res = _extract_rest_id_from_create_tweet_payload(item)
+            if res:
+                return res
+    return ""
+
+
+def execute_single_post_attempt(page, text_to_send, image_path, account_name: str = "", out_meta: dict | None = None):
+    captured_tweet_id = {"id": ""}
+
+    def _on_create_tweet_resp(resp):
+        try:
+            if "CreateTweet" not in (resp.url or ""):
+                return
+            if resp.status != 200:
+                return
+            data = resp.json()
+            rid = _extract_rest_id_from_create_tweet_payload(data)
+            if rid:
+                captured_tweet_id["id"] = rid
+        except Exception:
+            pass
+
+    listener_attached = False
     try:
         if is_stop_requested():
             return "aborted"
+        try:
+            page.on("response", _on_create_tweet_resp)
+            listener_attached = True
+        except Exception:
+            pass
+
         page.goto("https://x.com/compose/post", wait_until="domcontentloaded", timeout=30000)
         if is_stop_requested():
             return "aborted"
@@ -1398,7 +1737,7 @@ def execute_single_post_attempt(page, text_to_send, image_path, account_name: st
             page.keyboard.press("Control+Enter")
 
         post_start = time.time()
-        post_deadline = post_start + 3.5
+        post_deadline = post_start + 4.5
         while time.time() < post_deadline:
             elapsed = time.time() - post_start
             if elapsed >= 0.6:
@@ -1413,7 +1752,7 @@ def execute_single_post_attempt(page, text_to_send, image_path, account_name: st
                 try:
                     cur_url = page.url or ""
                     if "/compose/post" not in cur_url or editor.count() == 0 or not editor.is_visible():
-                        time.sleep(0.25)
+                        time.sleep(0.4)
                         break
                 except Exception:
                     break
@@ -1428,6 +1767,25 @@ def execute_single_post_attempt(page, text_to_send, image_path, account_name: st
         if err_type:
             save_account_screenshot(page, account_name, f"error_{err_type}")
             return err_type
+
+        if out_meta is not None:
+            posted_url = ""
+            if captured_tweet_id["id"] and account_name:
+                clean_u = sanitize_filename_part(account_name)
+                posted_url = f"https://x.com/{clean_u}/status/{captured_tweet_id['id']}"
+            else:
+                try:
+                    toast_lnk = page.locator('[data-testid="toast"] a[href*="/status/"], a[href*="/status/"]').last
+                    if toast_lnk.count() > 0:
+                        href = toast_lnk.get_attribute("href") or ""
+                        if "/status/" in href:
+                            posted_url = href if href.startswith("http") else f"https://x.com{href}"
+                except Exception:
+                    pass
+            if posted_url:
+                out_meta["post_url"] = posted_url
+                out_meta["tweet_id"] = captured_tweet_id["id"]
+
         save_account_screenshot(page, account_name, "posted")
         return "success"
     except Exception as e:
@@ -1436,15 +1794,23 @@ def execute_single_post_attempt(page, text_to_send, image_path, account_name: st
         logger.error(f"投稿実行エラー: {e}")
         save_account_screenshot(page, account_name, "error_exception")
         return "general_error"
+    finally:
+        if listener_attached:
+            try:
+                page.remove_listener("response", _on_create_tweet_resp)
+            except Exception:
+                pass
 
 
-def post_tweet_with_smart_retry(page, original_text, image_path, account_name: str = ""):
-    res1 = execute_single_post_attempt(page, original_text, image_path, account_name=account_name)
+def post_tweet_with_smart_retry(page, original_text, image_path, account_name: str = "", out_meta: dict | None = None):
+    res1 = execute_single_post_attempt(page, original_text, image_path, account_name=account_name, out_meta=out_meta)
     if res1 == "aborted" or is_stop_requested():
         return "aborted"
     if res1.startswith("suspended:"):
         return res1
     if res1 == "success":
+        if out_meta is not None:
+            out_meta["posted_text"] = original_text
         logger.info("=== ポスト送信完了 ===")
         return "success"
 
@@ -1460,12 +1826,14 @@ def post_tweet_with_smart_retry(page, original_text, image_path, account_name: s
     if is_stop_requested():
         return "aborted"
 
-    res2 = execute_single_post_attempt(page, spaced_text, image_path, account_name=account_name)
+    res2 = execute_single_post_attempt(page, spaced_text, image_path, account_name=account_name, out_meta=out_meta)
     if res2 == "aborted" or is_stop_requested():
         return "aborted"
     if res2.startswith("suspended:"):
         return res2
     if res2 == "success":
+        if out_meta is not None:
+            out_meta["posted_text"] = spaced_text
         logger.info(f"=== リトライによりポスト送信完了（絵文字: {chosen_emoji}） ===")
         return "success"
 
@@ -1476,6 +1844,452 @@ def post_tweet_with_smart_retry(page, original_text, image_path, account_name: s
     except Exception:
         pass
     return "skipped"
+
+
+# ==========================================
+# 自動ポスト削除設定・キュー・遅延待ち対応削除処理
+# ==========================================
+def load_auto_delete_settings_for_account(excel_path: str) -> dict[str, dict]:
+    defaults = {
+        "fixed": {"kind": "fixed", "enabled": 0, "min_time": 30, "max_time": 60, "max_count": 0, "unit": "分"},
+        "ai": {"kind": "ai", "enabled": 1, "min_time": 1, "max_time": 10, "max_count": 0, "unit": "秒"},
+    }
+    if not excel_path or not os.path.exists(excel_path):
+        return defaults
+    try:
+        wb = openpyxl.load_workbook(excel_path, data_only=True)
+        if "自動削除設定" not in wb.sheetnames:
+            return defaults
+        ws = wb["自動削除設定"]
+        for r in range(2, min(ws.max_row, 20) + 1):
+            act = normalize_text(ws.cell(r, 1).value)
+            if not act:
+                continue
+            act_low = act.lower()
+            kind = "fixed" if ("固定" in act or act_low.startswith("fixed")) else ("ai" if "ai" in act_low else None)
+            if not kind:
+                continue
+            raw_en = normalize_text(ws.cell(r, 3).value).lower()
+            en_val = 1 if raw_en in ("1", "on", "true", "有効", "はい", "yes") else 0
+            try:
+                mn = max(0, int(float(normalize_text(ws.cell(r, 4).value) or defaults[kind]["min_time"])))
+            except Exception:
+                mn = defaults[kind]["min_time"]
+            try:
+                mx = max(mn, int(float(normalize_text(ws.cell(r, 5).value) or defaults[kind]["max_time"])))
+            except Exception:
+                mx = max(mn, defaults[kind]["max_time"])
+            try:
+                mc = max(0, int(float(normalize_text(ws.cell(r, 6).value) or 0)))
+            except Exception:
+                mc = 0
+            raw_u = normalize_text(ws.cell(r, 7).value).lower()
+            if raw_u in ("秒", "sec", "secs", "second", "seconds", "s"):
+                unit = "秒"
+            elif raw_u in ("時間", "時", "hour", "hours", "hr", "hrs", "h"):
+                unit = "時間"
+            else:
+                unit = "分"
+            defaults[kind] = {
+                "kind": kind,
+                "enabled": en_val,
+                "min_time": mn,
+                "max_time": mx,
+                "max_count": mc,
+                "unit": unit,
+            }
+    except Exception:
+        pass
+    return defaults
+
+
+def _auto_delete_unit_mult(unit: str) -> int:
+    u = normalize_text(unit).lower()
+    if u in ("秒", "s", "sec", "second", "seconds"):
+        return 1
+    if u in ("時間", "時", "h", "hr", "hour", "hours"):
+        return 3600
+    return 60
+
+
+def resolve_post_delete_rule(excel_path: str, is_ai: bool, row_delete_time: str = "") -> tuple[bool, int, int]:
+    """戻り値: (auto_delete_enabled, delay_seconds, max_count_per_run)"""
+    all_cfg = load_auto_delete_settings_for_account(excel_path)
+    kind = "ai" if is_ai else "fixed"
+    cfg = all_cfg.get(kind, {})
+    max_count = int(cfg.get("max_count", 0) or 0)
+
+    row_raw = normalize_text(row_delete_time)
+    if (not is_ai) and row_raw:
+        low_r = row_raw.lower()
+        if low_r in ("0", "off", "false", "無効", "なし", "削除しない"):
+            return False, 0, max_count
+        min_s, max_s = parse_interval_seconds(row_raw)
+        delay = random.randint(min(min_s, max_s), max(min_s, max_s))
+        return True, max(1, delay), max_count
+
+    if int(cfg.get("enabled", 0) or 0) != 1:
+        return False, 0, max_count
+    mult = _auto_delete_unit_mult(cfg.get("unit", "分"))
+    min_s = max(1, int(cfg.get("min_time", 1)) * mult)
+    max_s = max(min_s, int(cfg.get("max_time", min_s)) * mult)
+    delay = random.randint(min_s, max_s) if min_s < max_s else min_s
+    return True, delay, max_count
+
+
+def _get_auto_delete_queue_path() -> str:
+    return os.path.join(get_app_dir(), AUTO_DELETE_QUEUE_FILE)
+
+
+def load_auto_delete_queue() -> list[dict]:
+    p = _get_auto_delete_queue_path()
+    if not os.path.exists(p):
+        return []
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def save_auto_delete_queue(items: list[dict]):
+    p = _get_auto_delete_queue_path()
+    try:
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(items[-500:], f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.warning(f"自動削除キュー保存エラー: {e}")
+
+
+def enqueue_auto_delete(
+    clean_id: str,
+    handle: str,
+    post_url: str,
+    post_text: str,
+    kind: str,
+    delay_sec: int,
+    max_count: int = 0,
+    tweet_id: str = "",
+) -> dict:
+    now_dt = datetime.now()
+    del_dt = now_dt + timedelta(seconds=max(1, int(delay_sec)))
+    entry = {
+        "id": f"{clean_id}_{now_dt.strftime('%Y%m%d%H%M%S')}_{random.randint(100, 999)}",
+        "clean_id": clean_id,
+        "handle": handle,
+        "kind": kind,
+        "post_url": post_url or "",
+        "tweet_id": tweet_id or "",
+        "text_snippet": (post_text or "").strip()[:80],
+        "posted_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "delete_at": del_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "max_count": int(max_count or 0),
+        "attempts": 0,
+        "status": "pending",
+    }
+    q = load_auto_delete_queue()
+    q.append(entry)
+    save_auto_delete_queue(q)
+    return entry
+
+
+def _mark_auto_delete_entry(entry_id: str, status: str, attempts: int | None = None, delay_retry_sec: int = 0):
+    q = load_auto_delete_queue()
+    changed = False
+    for it in q:
+        if it.get("id") == entry_id:
+            it["status"] = status
+            if attempts is not None:
+                it["attempts"] = attempts
+            if delay_retry_sec > 0:
+                it["delete_at"] = (datetime.now() + timedelta(seconds=delay_retry_sec)).strftime("%Y-%m-%d %H:%M:%S")
+            it["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            changed = True
+            break
+    if changed:
+        # 完了済み・失敗確定が溜まりすぎないよう最新200件+pendingだけ保持
+        active_or_recent = [x for x in q if x.get("status") == "pending"] + [x for x in q if x.get("status") != "pending"][-200:]
+        save_auto_delete_queue(active_or_recent)
+
+
+def _find_target_article_on_page(page, tweet_id: str = "", text_snippet: str = ""):
+    articles = page.locator('article[data-testid="tweet"]')
+    cnt = 0
+    try:
+        cnt = articles.count()
+    except Exception:
+        cnt = 0
+    if cnt <= 0:
+        return None
+    if tweet_id:
+        for i in range(min(cnt, 15)):
+            art = articles.nth(i)
+            try:
+                if art.locator(f'a[href*="/status/{tweet_id}"]').count() > 0:
+                    return art
+            except Exception:
+                pass
+    norm_snip = re.sub(r"\s+", "", (text_snippet or "")[:28])
+    if norm_snip:
+        for i in range(min(cnt, 20)):
+            art = articles.nth(i)
+            try:
+                body_txt = re.sub(r"\s+", "", art.inner_text(timeout=1500) or "")
+                if norm_snip in body_txt:
+                    return art
+            except Exception:
+                pass
+    if tweet_id:
+        return articles.first
+    return None
+
+
+def delete_x_post_with_wait(page, entry: dict, handle: str, clean_id: str) -> tuple[bool, str]:
+    """
+    Xの該当ポスト（個別URLまたはプロフィール一覧）を開き、
+    『・・・』押下後にメニューの『削除』が描画されるまでのラグを明示待機してから削除する。
+    """
+    post_url = str(entry.get("post_url") or "").strip()
+    tweet_id = str(entry.get("tweet_id") or "").strip()
+    text_snippet = str(entry.get("text_snippet") or "").strip()
+    if not tweet_id and "/status/" in post_url:
+        m = re.search(r"/status/(\d+)", post_url)
+        if m:
+            tweet_id = m.group(1)
+
+    candidate_urls = []
+    if post_url:
+        candidate_urls.append(post_url)
+    profile_url = f"https://x.com/{sanitize_filename_part(clean_id)}"
+    if profile_url not in candidate_urls:
+        candidate_urls.append(profile_url)
+
+    for nav_url in candidate_urls:
+        if is_stop_requested():
+            return False, "aborted"
+        logger.info(f"[{clean_id}] 🗑️ 削除対象ページを開きます: {nav_url}")
+        try:
+            page.goto(nav_url, wait_until="domcontentloaded", timeout=25000)
+        except Exception as nav_e:
+            logger.warning(f"[{clean_id}] 削除ページ遷移エラー ({nav_url}): {nav_e}")
+            continue
+
+        # すでに削除済みメッセージが出ているか確認
+        try:
+            body_html = page.content()
+            if any(msg in body_html for msg in ("このポストは削除されました", "このページは存在しません", "Hmm...this page doesn")):
+                return True, "already_deleted"
+        except Exception:
+            pass
+
+        # 投稿カード (article[data-testid="tweet"]) が描画されるまで最大15秒待機
+        art_deadline = time.time() + 15.0
+        target_art = None
+        while time.time() < art_deadline:
+            if is_stop_requested():
+                return False, "aborted"
+            target_art = _find_target_article_on_page(page, tweet_id=tweet_id, text_snippet=text_snippet)
+            if target_art is not None:
+                try:
+                    if target_art.is_visible(timeout=500):
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.4)
+
+        if target_art is None:
+            continue
+
+        try:
+            target_art.scroll_into_view_if_needed(timeout=3000)
+        except Exception:
+            pass
+        time.sleep(0.3)
+
+        # ・・・(caret)を押してから「削除」メニューが表示されるまでラグがあるため最大3回リトライ＋明示待機
+        caret_loc = target_art.locator('[data-testid="caret"]').first
+        try:
+            caret_loc.wait_for(state="visible", timeout=5000)
+        except Exception:
+            continue
+
+        clicked_delete_menu = False
+        for click_try in range(3):
+            if is_stop_requested():
+                return False, "aborted"
+            try:
+                caret_loc.click(timeout=3000)
+            except Exception:
+                try:
+                    caret_loc.click(force=True, timeout=3000)
+                except Exception:
+                    time.sleep(0.5)
+                    continue
+
+            # メニュー描画待機（最大6.0秒ポーリング）
+            menu_deadline = time.time() + 6.0
+            del_btn = None
+            while time.time() < menu_deadline:
+                if is_stop_requested():
+                    return False, "aborted"
+                try:
+                    items = page.locator('[role="menu"] [role="menuitem"], div[role="menuitem"]')
+                    m_cnt = items.count()
+                    for mi in range(m_cnt):
+                        cand = items.nth(mi)
+                        try:
+                            if not cand.is_visible(timeout=100):
+                                continue
+                            txt = normalize_text(cand.inner_text(timeout=200))
+                        except Exception:
+                            continue
+                        if (
+                            txt == "削除"
+                            or (txt.startswith("削除") and "ブックマーク" not in txt and "リスト" not in txt and "ハイライト" not in txt)
+                            or txt.lower() == "delete"
+                            or txt.lower().startswith("delete post")
+                        ):
+                            del_btn = cand
+                            break
+                except Exception:
+                    pass
+                if del_btn is not None:
+                    break
+                time.sleep(0.25)
+
+            if del_btn is not None:
+                time.sleep(0.25)
+                try:
+                    del_btn.click(timeout=3000)
+                    clicked_delete_menu = True
+                    break
+                except Exception:
+                    try:
+                        del_btn.click(force=True, timeout=3000)
+                        clicked_delete_menu = True
+                        break
+                    except Exception:
+                        pass
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            time.sleep(0.6)
+
+        if not clicked_delete_menu:
+            continue
+
+        # 確認ダイアログの「削除」ボタン ([data-testid="confirmationSheetConfirm"]) が表示されるまで最大6秒待機
+        confirm_btn = page.locator('[data-testid="confirmationSheetConfirm"]').first
+        try:
+            confirm_btn.wait_for(state="visible", timeout=6000)
+            time.sleep(0.2)
+            confirm_btn.click(timeout=3000)
+            time.sleep(1.2)
+            logger.info(f"✅ [{clean_id}] 自動ポスト削除完了: {post_url or text_snippet[:30]}")
+            return True, "deleted"
+        except Exception:
+            # フォールバックでダイアログ内ボタンテキスト検索
+            try:
+                dlg_btns = page.locator('[role="dialog"] button, [data-testid="confirmationSheetDialog"] button')
+                for bi in range(dlg_btns.count()):
+                    b_cand = dlg_btns.nth(bi)
+                    bt = normalize_text(b_cand.inner_text(timeout=300)).lower()
+                    if bt in ("削除", "delete"):
+                        b_cand.click(timeout=3000)
+                        time.sleep(1.2)
+                        logger.info(f"✅ [{clean_id}] 自動ポスト削除完了: {post_url or text_snippet[:30]}")
+                        return True, "deleted"
+            except Exception:
+                pass
+
+    return False, "対象投稿または削除メニューが画面上に見つかりませんでした"
+
+
+def process_due_auto_deletions(playwright_instance, acc: dict) -> bool:
+    """期限が到来した自動削除予約を最大件数(0=全件)に従って削除する"""
+    clean_id = acc["clean_id"]
+    handle = acc["handle"]
+    now_dt = datetime.now()
+    queue = load_auto_delete_queue()
+    due_entries = []
+    for it in queue:
+        if it.get("status") != "pending":
+            continue
+        if str(it.get("clean_id") or "").lower() != clean_id.lower():
+            continue
+        del_dt = _parse_posted_at_dt(it.get("delete_at", ""))
+        if del_dt and now_dt >= del_dt:
+            due_entries.append(it)
+
+    if not due_entries:
+        return False
+
+    cfg_map = load_auto_delete_settings_for_account(acc.get("excel_path") or "")
+    any_worked = False
+    fixed_due = [e for e in due_entries if e.get("kind") == "fixed"]
+    ai_due = [e for e in due_entries if e.get("kind") != "fixed"]
+
+    batch: list[dict] = []
+    fx_limit = int(cfg_map["fixed"].get("max_count", 0) or 0)
+    ai_limit = int(cfg_map["ai"].get("max_count", 0) or 0)
+    batch.extend(fixed_due[:fx_limit] if fx_limit > 0 else fixed_due)
+    batch.extend(ai_due[:ai_limit] if ai_limit > 0 else ai_due)
+    if not batch:
+        return False
+
+    session_dir = resolve_session_dir(handle)
+    acc_rt_del, _ = load_account_runtime_settings(acc.get("excel_path") or "")
+    guard_ok_del, guard_path_del, guard_reason_del = _acquire_account_concurrency_guard(
+        session_dir, clean_id, enabled=bool(acc_rt_del.get("concurrent_guard", 1))
+    )
+    if not guard_ok_del:
+        logger.warning(f"🛡️ [{clean_id}] 同時稼働ガードにより自動削除を延期しました: {guard_reason_del}")
+        return False
+
+    context = None
+    set_active_bot_profile(clean_id)
+    try:
+        context = launch_browser_safely(
+            playwright_instance,
+            session_dir,
+            show_browser=bool(acc_rt_del.get("show_browser", 1)),
+            stealth_env=bool(acc_rt_del.get("stealth_env", 1)),
+        )
+        page = context.pages[0] if len(context.pages) > 0 else context.new_page()
+        apply_media_blocking(page)
+        if acc.get("auth_token"):
+            context.add_cookies([{"name": "auth_token", "value": acc["auth_token"], "domain": ".x.com", "path": "/"}])
+
+        for entry in batch:
+            if is_stop_requested():
+                break
+            ok, msg = delete_x_post_with_wait(page, entry, handle, clean_id)
+            any_worked = True
+            if ok:
+                _mark_auto_delete_entry(entry["id"], "deleted")
+            else:
+                att = int(entry.get("attempts", 0) or 0) + 1
+                if att >= 3:
+                    logger.warning(f"❌ [{clean_id}] Post {entry.get('id')} の自動削除を断念({att}/3回目): {msg}")
+                    _mark_auto_delete_entry(entry["id"], "failed", attempts=att)
+                else:
+                    logger.warning(f"⏳ [{clean_id}] Post {entry.get('id')} の自動削除を再試行予定(3分後 / {att}/3回目): {msg}")
+                    _mark_auto_delete_entry(entry["id"], "pending", attempts=att, delay_retry_sec=180)
+    except Exception as del_err:
+        logger.warning(f"⚠️ [{clean_id}] 自動削除バッチ処理エラー: {del_err}")
+    finally:
+        if context:
+            try:
+                context.close()
+            except Exception:
+                pass
+        _release_account_concurrency_guard(guard_path_del)
+        set_active_bot_profile(None)
+    return any_worked
 
 
 def resolve_session_dir(handle: str) -> str:
@@ -1618,11 +2432,209 @@ class _CdpContextProxy:
                 pass
 
 
-def _launch_browser_via_cdp_fallback(p, session_dir: str):
+_STARTUP_WARMED_ACCOUNTS: set[str] = set()
+
+
+def _is_pid_running_local(pid: int) -> bool:
+    if not pid or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not h:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(exit_code)):
+                    return exit_code.value == 259  # STILL_ACTIVE
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _acquire_account_concurrency_guard(
+    session_dir: str,
+    clean_id: str,
+    enabled: bool = True,
+) -> tuple[bool, str | None, str]:
+    """
+    「同時稼働ガード」: 同一PCでの二重起動や共有フォルダ経由の別PC同時ログインを防止する。
+    """
+    if not enabled:
+        return True, None, ""
+
+    if HAS_PORTABILITY and hasattr(account_portability, "is_profile_locked_or_open"):
+        try:
+            if account_portability.is_profile_locked_or_open(get_app_dir(), session_dir, clean_id):
+                return False, None, "同一アカウントのプロファイルが別ブラウザ/別プロセスで使用中です"
+        except Exception:
+            pass
+
+    os.makedirs(session_dir, exist_ok=True)
+    guard_path = os.path.join(session_dir, "_xbot_active_guard.json")
+    my_host = socket.gethostname()
+    my_pid = os.getpid()
+    now_ts = time.time()
+
+    if os.path.exists(guard_path):
+        try:
+            with open(guard_path, "r", encoding="utf-8") as gf:
+                old = json.load(gf)
+            old_host = str(old.get("host") or "")
+            old_pid = int(old.get("pid") or 0)
+            old_ts = float(old.get("ts") or 0.0)
+            age_sec = now_ts - old_ts
+            if age_sec < 900:
+                if old_host and old_host != my_host:
+                    return False, None, f"別PC({old_host})で稼働中のロックを検知"
+                if old_host == my_host and old_pid and old_pid != my_pid and _is_pid_running_local(old_pid):
+                    return False, None, f"別プロセス(PID={old_pid})で同時稼働中"
+        except Exception:
+            pass
+
+    try:
+        with open(guard_path, "w", encoding="utf-8") as gf:
+            json.dump({"pid": my_pid, "host": my_host, "ts": now_ts, "account": clean_id}, gf, ensure_ascii=False)
+    except Exception:
+        return True, None, ""
+    return True, guard_path, ""
+
+
+def _release_account_concurrency_guard(guard_path: str | None) -> None:
+    if not guard_path:
+        return
+    try:
+        if os.path.exists(guard_path):
+            with open(guard_path, "r", encoding="utf-8") as gf:
+                cur = json.load(gf)
+            if int(cur.get("pid") or 0) == os.getpid() and str(cur.get("host") or "") == socket.gethostname():
+                os.remove(guard_path)
+    except Exception:
+        try:
+            if os.path.exists(guard_path):
+                os.remove(guard_path)
+        except Exception:
+            pass
+
+
+def _get_stealth_viewport(session_dir: str, stealth_env: bool = True) -> dict:
+    if not stealth_env:
+        return {"width": 1280, "height": 800}
+    presets = [
+        {"width": 1280, "height": 800},
+        {"width": 1366, "height": 768},
+        {"width": 1440, "height": 900},
+        {"width": 1280, "height": 720},
+    ]
+    key = os.path.basename(os.path.normpath(session_dir or "default"))
+    idx = sum(ord(ch) for ch in key) % len(presets)
+    return presets[idx]
+
+
+def _apply_stealth_context_init(ctx, stealth_env: bool = True) -> None:
+    if not stealth_env or ctx is None:
+        return
+    try:
+        ctx.add_init_script(
+            "try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch (e) {}"
+        )
+    except Exception:
+        pass
+
+
+def perform_startup_warmup(page, clean_id: str, session_dir: str, enabled: bool = True) -> None:
+    """
+    「起動時ウォームアップ」: 起動/切替直後にホームタイムラインを人間らしく閲覧・スクロールする。
+    通常約5〜8秒、移行ZIP再バインド直後は約10〜13秒実施する。
+    """
+    if not enabled or page is None or is_stop_requested():
+        return
+    need_rebind = False
+    if HAS_PORTABILITY and hasattr(account_portability, "should_rebind_profile"):
+        try:
+            need_rebind, _ = account_portability.should_rebind_profile(session_dir)
+        except Exception:
+            need_rebind = False
+    if clean_id in _STARTUP_WARMED_ACCOUNTS and not need_rebind:
+        return
+
+    dur = random.uniform(10.0, 13.0) if need_rebind else random.uniform(5.0, 8.0)
+    logger.info(f"🔥 [{clean_id}] 起動時ウォームアップを実行中（約{dur:.1f}秒）...")
+    try:
+        cur_url = str(getattr(page, "url", "") or "")
+        if "x.com" not in cur_url and "twitter.com" not in cur_url:
+            page.goto("https://x.com/home", timeout=25000, wait_until="domcontentloaded")
+        end_at = time.time() + dur
+        while time.time() < end_at:
+            if is_stop_requested():
+                return
+            try:
+                page.mouse.wheel(0, random.randint(220, 520))
+            except Exception:
+                pass
+            if interruptible_sleep(min(random.uniform(1.4, 2.5), max(0.3, end_at - time.time()))):
+                return
+        _STARTUP_WARMED_ACCOUNTS.add(clean_id)
+    except Exception as warm_err:
+        logger.debug(f"[{clean_id}] 起動時ウォームアップスキップ: {warm_err}")
+
+
+def perform_idle_warmup_wait(page, wait_seconds: float, enabled: bool = True, handle: str = "") -> bool:
+    """
+    「待機中ウォームアップ」: 8秒以上の待機時に本来の待機枠内でタイムラインを自然閲覧する。
+    追加の待ち時間は増やさず wait_seconds 以内で完了する。停止要求があれば True を返す。
+    """
+    total = max(0.0, float(wait_seconds))
+    if total <= 0:
+        return is_stop_requested()
+    if not enabled or total < 8.0 or page is None:
+        return interruptible_sleep(total)
+
+    logger.info(f"☕ [{handle}] 待機中ウォームアップ実施（待機枠 {total:.1f}秒 内）")
+    end_at = time.time() + total
+    try:
+        cur_url = str(getattr(page, "url", "") or "")
+        if "x.com/home" not in cur_url:
+            try:
+                page.goto("https://x.com/home", timeout=15000, wait_until="domcontentloaded")
+            except Exception:
+                pass
+        while time.time() < end_at:
+            if is_stop_requested():
+                return True
+            rem = end_at - time.time()
+            if rem <= 0.3:
+                break
+            try:
+                delta = random.randint(180, 460) if random.random() < 0.85 else -random.randint(80, 200)
+                page.mouse.wheel(0, delta)
+            except Exception:
+                pass
+            if interruptible_sleep(min(random.uniform(1.8, 3.2), rem)):
+                return True
+    except Exception:
+        rem = end_at - time.time()
+        if rem > 0:
+            return interruptible_sleep(rem)
+    return is_stop_requested()
+
+
+def _launch_browser_via_cdp_fallback(p, session_dir: str, stealth_env: bool = True):
     exe = _find_local_browser_exe()
     if not exe:
         raise RuntimeError("CDPフォールバック用の Chrome / Edge 実行ファイルが見つかりません。")
     port = _find_free_local_port()
+    vp = _get_stealth_viewport(session_dir, stealth_env=stealth_env)
     cmd = [
         exe,
         f"--user-data-dir={session_dir}",
@@ -1630,10 +2642,12 @@ def _launch_browser_via_cdp_fallback(p, session_dir: str):
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-mode",
-        "--disable-blink-features=AutomationControlled",
-        "--window-size=1280,800",
-        "about:blank",
+        f"--window-size={vp['width']},{vp['height']}",
     ]
+    if stealth_env:
+        cmd.append("--disable-blink-features=AutomationControlled")
+        cmd.append("--enforce-webrtc-ip-handling-policy=disable_non_proxied_udp")
+    cmd.append("about:blank")
     creationflags = 0
     if sys.platform == "win32":
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
@@ -1661,30 +2675,38 @@ def _launch_browser_via_cdp_fallback(p, session_dir: str):
             pass
         raise RuntimeError(f"X用ブラウザのCDPポート({port})待機がタイムアウトしました。")
     browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
-    ctx = browser.contexts[0] if browser.contexts else browser.new_context(viewport={"width": 1280, "height": 800})
+    ctx = browser.contexts[0] if browser.contexts else browser.new_context(viewport=vp)
+    _apply_stealth_context_init(ctx, stealth_env=stealth_env)
     logger.info("🌐 [ブラウザ起動] 直接起動モード (CDP) で X用ウィンドウを開きました。")
     return _CdpContextProxy(browser, ctx, proc)
 
 
-def launch_browser_safely(p, session_dir):
+def launch_browser_safely(p, session_dir, show_browser: bool = True, stealth_env: bool = True):
     if HAS_PORTABILITY:
         try:
             account_portability.prepare_profile_before_launch(session_dir, logger=logger)
         except Exception as reb_pre_err:
             logger.warning(f"⚠️ [ポータブル移行準備エラー] {reb_pre_err}")
     _cleanup_stale_session_locks(session_dir, force_kill=False)
+    vp = _get_stealth_viewport(session_dir, stealth_env=stealth_env)
+    args = [
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-mode",
+    ]
+    if stealth_env:
+        args.append("--disable-blink-features=AutomationControlled")
+        args.append("--enforce-webrtc-ip-handling-policy=disable_non_proxied_udp")
     kwargs = {
         "user_data_dir": session_dir,
-        "headless": False,
+        "headless": not bool(show_browser),
         "timeout": 12000,
-        "viewport": {"width": 1280, "height": 800},
-        "args": [
-            "--disable-blink-features=AutomationControlled",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-background-mode",
-        ],
+        "viewport": vp,
+        "args": args,
     }
+    if stealth_env:
+        kwargs["timezone_id"] = "Asia/Tokyo"
+        kwargs["locale"] = "ja-JP"
     cleaned_force = False
     for ch_label, ch_kwargs in [
         ("Google Chrome", {"channel": "chrome"}),
@@ -1695,7 +2717,11 @@ def launch_browser_safely(p, session_dir):
         try:
             ctx = p.chromium.launch_persistent_context(**kwargs, **ch_kwargs)
             if _is_context_alive(ctx):
-                logger.info(f"🌐 [ブラウザ起動] {ch_label} を使用します。")
+                _apply_stealth_context_init(ctx, stealth_env=stealth_env)
+                logger.info(
+                    f"🌐 [ブラウザ起動] {ch_label} を使用します"
+                    f"（画面={'表示' if show_browser else '非表示'} / ステルス={'ON' if stealth_env else 'OFF'}）。"
+                )
                 if HAS_PORTABILITY:
                     try:
                         account_portability.complete_profile_rebind_if_needed(ctx, session_dir, logger=logger)
@@ -1713,7 +2739,7 @@ def launch_browser_safely(p, session_dir):
             _cleanup_stale_session_locks(session_dir, force_kill=True)
             cleaned_force = True
 
-    ctx = _launch_browser_via_cdp_fallback(p, session_dir)
+    ctx = _launch_browser_via_cdp_fallback(p, session_dir, stealth_env=stealth_env)
     if HAS_PORTABILITY:
         try:
             account_portability.complete_profile_rebind_if_needed(ctx, session_dir, logger=logger)
@@ -2025,6 +3051,9 @@ def safe_run():
                     switch_account_log(clean_id)
                     account_suspended = False
                     try:
+                        if process_due_auto_deletions(p, acc):
+                            worked_in_this_cycle = True
+
                         now = datetime.now()
                         themes = load_theme_sheets(excel_path, handle=handle, now_dt=now)
 
@@ -2073,7 +3102,27 @@ def safe_run():
                             if is_stop_requested():
                                 break
 
-                            target_tweet = _pick_target_tweet(theme)
+                            db_skip_enabled = (
+                                str(st.get("ai_skip_db_enabled", "0")).strip().lower()
+                                not in ("0", "off", "false", "無効", "no")
+                            )
+                            excluded_db_themes: set[str] | None = None
+                            if is_ai_theme and HAS_AI_ENGINE and db_skip_enabled and hasattr(ai_post_engine, "get_skipped_themes_set"):
+                                excluded_db_themes = ai_post_engine.get_skipped_themes_set(
+                                    clean_id, sheet_name=sheet_name, app_dir=get_app_dir()
+                                )
+                                if excluded_db_themes:
+                                    filtered_eligible = [
+                                        it for it in eligible
+                                        if re.sub(r"\s+", " ", normalize_text(it.get("raw_text", "")).lower()) not in excluded_db_themes
+                                    ]
+                                    if filtered_eligible:
+                                        eligible = filtered_eligible
+                                    elif any(ai_post_engine.is_explicit_theme_row(it.get("raw_text", "")) for it in eligible):
+                                        logger.info(f"🗄️ [{handle} / {sheet_name}] スキップDB登録済みのため今回の全行テーマを除外しました。")
+                                        continue
+
+                            target_tweet = _pick_target_tweet({"settings": st, "eligible_tweets": eligible})
                             selected_box_theme = ""
                             box_theme_src = ""
                             theme_state_key = f"{clean_id}::{sheet_name}"
@@ -2090,7 +3139,11 @@ def safe_run():
                                         state_key=theme_state_key,
                                         app_dir=get_app_dir(),
                                         advance=False,
+                                        excluded_themes=excluded_db_themes,
                                     )
+                                    if not selected_box_theme and excluded_db_themes:
+                                        logger.info(f"🗄️ [{handle} / {sheet_name}] スキップDB登録済みのため全テーマ除外（投稿なし）。")
+                                        continue
                                     cur_sum = ai_post_engine.format_theme_item_summary(selected_box_theme)
                                     nxt_sum = ai_post_engine.format_theme_item_summary(nxt_box_theme)
                                     nxt_idx = (box_idx % box_total) + 1
@@ -2138,16 +3191,80 @@ def safe_run():
                                     )
                                     target_text = replace_dynamic_tags(generated_txt)
                                     if not target_text.strip() or ai_post_engine.is_ai_refusal_response(target_text):
-                                        raise ai_post_engine.AIRefusalError(f"生成拒否/スキップ出力のため投稿を中止しました: {target_text[:60]}")
+                                        raise ai_post_engine.AIRefusalError(
+                                            f"生成拒否/スキップ出力のため投稿を中止しました: {target_text[:60]}",
+                                            engine=used_eng,
+                                            output_preview=target_text,
+                                        )
                                     if ai_post_engine.is_search_or_loading_output(target_text):
-                                        raise RuntimeError(f"AIがWeb検索・生成中の状態のためXへの投稿を中止しました: {target_text[:60]}")
+                                        raise ai_post_engine.AISkipError(
+                                            f"AIがWeb検索・生成中の状態のためXへの投稿を中止しました: {target_text[:60]}",
+                                            reason="search_loading",
+                                            engine=used_eng,
+                                            output_preview=target_text,
+                                        )
                                     if selected_hashtag:
                                         target_text = ai_post_engine.apply_hashtag_to_post(target_text, selected_hashtag)
+                                    ng_check_on = str(st.get("ai_ng_check_enabled", "1")).strip().lower() not in ("0", "off", "false", "無効", "no")
+                                    ng_words_spec = str(st.get("ai_ng_words") or "").strip() if ng_check_on else ""
+                                    if ng_words_spec:
+                                        matched_ngs = ai_post_engine.find_ng_words_in_text(target_text, ng_words_spec)
+                                        if matched_ngs:
+                                            raise ai_post_engine.AINGWordError(
+                                                f"AI出力文章にNG語句が含まれたためスキップしました ({', '.join(matched_ngs)}): {target_text[:60]}",
+                                                matched_ng_words=matched_ngs,
+                                                engine=used_eng,
+                                                output_preview=target_text,
+                                            )
                                     logger.info(f"✨ [{handle}] AI生成完了 ({used_eng}): {target_text[:45]}...")
                                 except Exception as ai_err:
-                                    logger.error(f"❌ [{handle}] テーマ「{sheet_name}」AI生成失敗: {ai_err}")
+                                    logger.warning(f"⏭️ [{handle}] テーマ「{sheet_name}」AI生成スキップ/失敗: {ai_err}")
                                     if is_stop_requested():
                                         break
+                                    db_enabled = str(st.get("ai_skip_db_enabled", "0")).strip().lower() not in ("0", "off", "false", "無効", "no")
+                                    if db_enabled:
+                                        skip_reason = getattr(ai_err, "reason", "generation_failed")
+                                        skip_eng = getattr(ai_err, "engine", "")
+                                        skip_ngs = getattr(ai_err, "matched_ng_words", None)
+                                        skip_prev = getattr(ai_err, "output_preview", "")
+                                        theme_lbl = selected_box_theme or str(target_tweet.get("raw_text") or "")[:60]
+                                        ai_post_engine.save_ai_skip_db_entry(
+                                            clean_id=clean_id,
+                                            reason=skip_reason,
+                                            engine=skip_eng,
+                                            sheet_name=sheet_name,
+                                            theme_label=theme_lbl,
+                                            matched_ng_words=skip_ngs,
+                                            output_preview=skip_prev,
+                                            detail=str(ai_err),
+                                            app_dir=get_app_dir(),
+                                        )
+                                        if selected_box_theme and box_theme_src and HAS_AI_ENGINE:
+                                            ai_post_engine.advance_ai_theme_from_box(
+                                                box_theme_src,
+                                                state_key=theme_state_key,
+                                                app_dir=get_app_dir(),
+                                                excluded_themes=excluded_db_themes,
+                                            )
+                                        logger.info(f"🗄️ [{handle}] スキップ履歴DBへ記録し次回以降の巡回対象から除外しました (reason={skip_reason})")
+                                    if st.get("ai_skip_wait_min") is not None or st.get("ai_skip_wait_max") is not None:
+                                        s_min, _ = parse_skip_wait_seconds(st.get("ai_skip_wait_min", "0"))
+                                        s_max, _ = parse_skip_wait_seconds(st.get("ai_skip_wait_max", str(st.get("ai_skip_wait_min", "0"))))
+                                        if s_max < s_min:
+                                            s_max = s_min
+                                    else:
+                                        s_min, s_max = parse_skip_wait_seconds(st.get("ai_skip_wait_range", "0"))
+                                    skip_wait = random.randint(min(s_min, s_max), max(s_min, s_max)) if s_min < s_max else s_min
+                                    next_post_times[schedule_key] = datetime.now() + timedelta(seconds=skip_wait)
+                                    write_bot_status("", "", next_post_times)
+                                    if skip_wait <= 0:
+                                        logger.info(f"⏳ [{handle} / {sheet_name}] スキップ時待機: 0秒（待機なしで即次へ）")
+                                    else:
+                                        logger.info(
+                                            f"⏳ [{handle} / {sheet_name}] スキップ時待機: {next_post_times[schedule_key].strftime('%H:%M:%S')} "
+                                            f"({skip_wait // 60}分 {skip_wait % 60}秒 後)"
+                                        )
+                                    worked_in_this_cycle = True
                                     continue
                                 if is_stop_requested():
                                     break
@@ -2167,21 +3284,46 @@ def safe_run():
                             session_dir = resolve_session_dir(handle)
                             logger.info(f"📂 プロファイル参照先: {session_dir}")
 
+                            acc_rt_cfg, _ = load_account_runtime_settings(excel_path)
+                            show_browser_flag = bool(acc_rt_cfg.get("show_browser", 1))
+                            stealth_env_flag = bool(acc_rt_cfg.get("stealth_env", 1))
+                            concurrent_guard_flag = bool(acc_rt_cfg.get("concurrent_guard", 1))
+                            startup_warmup_flag = bool(acc_rt_cfg.get("startup_warmup", 1))
+                            idle_warmup_flag = bool(acc_rt_cfg.get("idle_warmup", 1))
+
+                            guard_ok, guard_lock_path, guard_msg = _acquire_account_concurrency_guard(
+                                session_dir, clean_id, enabled=concurrent_guard_flag
+                            )
+                            if not guard_ok:
+                                logger.warning(f"🛡️ [{handle}] 同時稼働ガード発動: {guard_msg} → 二重ログイン/ログアウト防止のためスキップします。")
+                                worked_in_this_cycle = True
+                                continue
+
                             context, page, is_suspended, suspension_reason = None, None, False, ""
                             set_active_bot_profile(clean_id)
                             write_bot_status(clean_id, sheet_name, next_post_times)
+                            post_meta: dict = {}
+                            idle_wait_done = False
+                            post_cooldown_sec = random.uniform(8.0, 12.0) if idle_warmup_flag else random.uniform(5.0, 10.0)
                             try:
-                                context = launch_browser_safely(p, session_dir)
+                                context = launch_browser_safely(
+                                    p,
+                                    session_dir,
+                                    show_browser=show_browser_flag,
+                                    stealth_env=stealth_env_flag,
+                                )
                                 page = context.pages[0] if len(context.pages) > 0 else context.new_page()
                                 apply_media_blocking(page)
 
                                 if acc.get("auth_token"):
                                     context.add_cookies([{"name": "auth_token", "value": acc["auth_token"], "domain": ".x.com", "path": "/"}])
 
+                                perform_startup_warmup(page, clean_id, session_dir, enabled=startup_warmup_flag)
+
                                 if is_stop_requested():
                                     break
 
-                                res = post_tweet_with_smart_retry(page, target_text, target_img, account_name=clean_id)
+                                res = post_tweet_with_smart_retry(page, target_text, target_img, account_name=clean_id, out_meta=post_meta)
                                 if res == "aborted" or is_stop_requested():
                                     logger.info(f"🛑 [{handle}] 停止指示により投稿処理を中断しました（Excelステータスは未投稿のまま維持）。")
                                     break
@@ -2207,6 +3349,7 @@ def safe_run():
                                                 box_theme_src,
                                                 state_key=theme_state_key,
                                                 app_dir=get_app_dir(),
+                                                excluded_themes=excluded_db_themes,
                                             )
                                     else:
                                         update_excel_status(
@@ -2223,6 +3366,36 @@ def safe_run():
                                             )
                                         except Exception as ps_err:
                                             logger.warning(f"⚠️ [ポータブルセッション保存警告] {ps_err}")
+
+                                    # 自動ポスト削除判定（即時実行 or キュー予約）
+                                    should_del, del_delay, del_max_cnt = resolve_post_delete_rule(
+                                        excel_path,
+                                        is_ai=is_ai_theme,
+                                        row_delete_time=target_tweet.get("delete_time", ""),
+                                    )
+                                    if should_del:
+                                        del_entry = enqueue_auto_delete(
+                                            clean_id=clean_id,
+                                            handle=handle,
+                                            post_url=post_meta.get("post_url", ""),
+                                            post_text=post_meta.get("posted_text", target_text),
+                                            kind="ai" if is_ai_theme else "fixed",
+                                            delay_sec=del_delay,
+                                            max_count=del_max_cnt,
+                                            tweet_id=post_meta.get("tweet_id", ""),
+                                        )
+                                        logger.info(f"🗑️ [{handle}] 自動ポスト削除を予約しました ({del_delay}秒後 / URL={post_meta.get('post_url') or '本文検索'})")
+                                        if del_delay <= 20:
+                                            if not perform_idle_warmup_wait(page, del_delay, enabled=idle_warmup_flag, handle=handle):
+                                                ok_d, msg_d = delete_x_post_with_wait(page, del_entry, handle, clean_id)
+                                                if ok_d:
+                                                    _mark_auto_delete_entry(del_entry["id"], "deleted")
+                                                else:
+                                                    logger.warning(f"⏳ [{handle}] 即時自動削除を再試行キューへ残します: {msg_d}")
+                                    if idle_warmup_flag and not is_stop_requested():
+                                        if perform_idle_warmup_wait(page, post_cooldown_sec, enabled=True, handle=handle):
+                                            break
+                                        idle_wait_done = True
                                 else:
                                     if not is_ai_theme:
                                         update_excel_status(
@@ -2240,6 +3413,7 @@ def safe_run():
                                         logger.info(f"🧹 [{handle}] の自動投稿用ブラウザを安全に終了しました。")
                                     except Exception:
                                         pass
+                                _release_account_concurrency_guard(guard_lock_path)
                                 set_active_bot_profile(None)
 
                             if is_suspended:
@@ -2265,7 +3439,7 @@ def safe_run():
                                 f"({wait_sec // 60}分 {wait_sec % 60}秒 後)"
                             )
                             worked_in_this_cycle = True
-                            if interruptible_sleep(random.uniform(5.0, 10.0)):
+                            if not idle_wait_done and interruptible_sleep(post_cooldown_sec):
                                 break
                     finally:
                         switch_account_log(None)
@@ -2341,6 +3515,16 @@ def run_single_test(target_account: str, target_theme: str = ""):
             logger.warning(f"⚠️ [{acc['handle']}] テスト投稿可能な未投稿ポストがありません（投稿時間外または全件投稿済み）。")
             return
 
+        db_skip_test_on = (
+            str(chosen_theme["settings"].get("ai_skip_db_enabled", "0")).strip().lower()
+            not in ("0", "off", "false", "無効", "no")
+        )
+        excluded_test_themes: set[str] | None = None
+        if chosen_theme.get("is_ai") and HAS_AI_ENGINE and db_skip_test_on and hasattr(ai_post_engine, "get_skipped_themes_set"):
+            excluded_test_themes = ai_post_engine.get_skipped_themes_set(
+                acc["clean_id"], sheet_name=chosen_theme["sheet_name"], app_dir=get_app_dir()
+            )
+
         selected_box_theme = ""
         box_theme_src = ""
         theme_state_key = f"{acc['clean_id']}::{chosen_theme['sheet_name']}"
@@ -2357,7 +3541,11 @@ def run_single_test(target_account: str, target_theme: str = ""):
                     state_key=theme_state_key,
                     app_dir=get_app_dir(),
                     advance=False,
+                    excluded_themes=excluded_test_themes,
                 )
+                if not selected_box_theme and excluded_test_themes:
+                    logger.warning(f"🗄️ [{acc['handle']}] 全テーマがスキップDBに登録済みのため実行対象がありません。")
+                    return
                 cur_sum = ai_post_engine.format_theme_item_summary(selected_box_theme)
                 nxt_sum = ai_post_engine.format_theme_item_summary(nxt_box_theme)
                 nxt_idx = (box_idx % box_total) + 1
@@ -2390,17 +3578,41 @@ def run_single_test(target_account: str, target_theme: str = ""):
                         f"({tag_idx}/{tag_total}件目 / 次回: {nxt_tag})"
                     )
             prompt_src = replace_dynamic_tags(expand_spintax(chosen_tweet["raw_text"]))
-            generated_txt, used_eng = ai_post_engine.generate_ai_post(
-                prompt_instruction=prompt_src,
-                ai_settings=chosen_theme["settings"],
-                account_name=acc.get("name") or acc["handle"],
-                clean_id=acc["clean_id"],
-                app_dir=get_app_dir(),
-                logger=logger,
-                selected_hashtag=selected_hashtag,
-                sheet_name=chosen_theme["sheet_name"],
-                selected_theme_item=selected_box_theme or None,
-            )
+            try:
+                generated_txt, used_eng = ai_post_engine.generate_ai_post(
+                    prompt_instruction=prompt_src,
+                    ai_settings=chosen_theme["settings"],
+                    account_name=acc.get("name") or acc["handle"],
+                    clean_id=acc["clean_id"],
+                    app_dir=get_app_dir(),
+                    logger=logger,
+                    selected_hashtag=selected_hashtag,
+                    sheet_name=chosen_theme["sheet_name"],
+                    selected_theme_item=selected_box_theme or None,
+                )
+            except Exception as ai_test_err:
+                logger.warning(f"⏭️ AIテスト生成スキップ/失敗: {ai_test_err}")
+                db_enabled = str(chosen_theme["settings"].get("ai_skip_db_enabled", "0")).strip().lower() not in ("0", "off", "false", "無効", "no")
+                if db_enabled:
+                    ai_post_engine.save_ai_skip_db_entry(
+                        clean_id=acc["clean_id"],
+                        reason=getattr(ai_test_err, "reason", "generation_failed"),
+                        engine=getattr(ai_test_err, "engine", ""),
+                        sheet_name=chosen_theme["sheet_name"],
+                        theme_label=selected_box_theme or str(chosen_tweet.get("raw_text") or "")[:60],
+                        matched_ng_words=getattr(ai_test_err, "matched_ng_words", None),
+                        output_preview=getattr(ai_test_err, "output_preview", ""),
+                        detail=str(ai_test_err),
+                        app_dir=get_app_dir(),
+                    )
+                    if selected_box_theme and box_theme_src and HAS_AI_ENGINE:
+                        ai_post_engine.advance_ai_theme_from_box(
+                            box_theme_src,
+                            state_key=theme_state_key,
+                            app_dir=get_app_dir(),
+                            excluded_themes=excluded_test_themes,
+                        )
+                return
             if is_stop_requested():
                 logger.info("🛑 停止指示によりテスト投稿を中断しました。")
                 return
@@ -2413,6 +3625,13 @@ def run_single_test(target_account: str, target_theme: str = ""):
                 return
             if selected_hashtag:
                 target_text = ai_post_engine.apply_hashtag_to_post(target_text, selected_hashtag)
+            ng_check_on_t = str(chosen_theme["settings"].get("ai_ng_check_enabled", "1")).strip().lower() not in ("0", "off", "false", "無効", "no")
+            ng_spec_t = str(chosen_theme["settings"].get("ai_ng_words") or "").strip() if ng_check_on_t else ""
+            if ng_spec_t:
+                matched_ngs_t = ai_post_engine.find_ng_words_in_text(target_text, ng_spec_t)
+                if matched_ngs_t:
+                    logger.error(f"🚫 NG語句検出 ({', '.join(matched_ngs_t)}) のためテスト投稿をスキップしました: {target_text[:60]}")
+                    return
             logger.info(f"✨ AIテスト生成 ({used_eng}): {target_text[:45]}...")
         else:
             target_text = replace_dynamic_tags(expand_spintax(chosen_tweet["raw_text"]))
@@ -2420,17 +3639,39 @@ def run_single_test(target_account: str, target_theme: str = ""):
         session_dir = resolve_session_dir(acc["handle"])
 
         logger.info(f"🧪 テスト対象: テーマ「{chosen_theme['sheet_name']}」行{chosen_tweet.get('row') or '-'} / {target_text[:40]}...")
+        acc_rt_test, _ = load_account_runtime_settings(excel_path)
+        show_browser_test = bool(acc_rt_test.get("show_browser", 1))
+        stealth_env_test = bool(acc_rt_test.get("stealth_env", 1))
+        concurrent_guard_test = bool(acc_rt_test.get("concurrent_guard", 1))
+        startup_warmup_test = bool(acc_rt_test.get("startup_warmup", 1))
+        idle_warmup_test = bool(acc_rt_test.get("idle_warmup", 1))
+
+        guard_ok_t, guard_path_t, guard_msg_t = _acquire_account_concurrency_guard(
+            session_dir, acc["clean_id"], enabled=concurrent_guard_test
+        )
+        if not guard_ok_t:
+            logger.warning(f"🛡️ [{acc['handle']}] 同時稼働ガード発動: {guard_msg_t}")
+            return
+
         set_active_bot_profile(acc["clean_id"])
         with sync_playwright() as p:
             context, page = None, None
+            test_meta: dict = {}
             try:
-                context = launch_browser_safely(p, session_dir)
+                context = launch_browser_safely(
+                    p,
+                    session_dir,
+                    show_browser=show_browser_test,
+                    stealth_env=stealth_env_test,
+                )
                 page = context.pages[0] if len(context.pages) > 0 else context.new_page()
                 apply_media_blocking(page)
                 if acc.get("auth_token"):
                     context.add_cookies([{"name": "auth_token", "value": acc["auth_token"], "domain": ".x.com", "path": "/"}])
 
-                res = post_tweet_with_smart_retry(page, target_text, target_img, account_name=acc["clean_id"])
+                perform_startup_warmup(page, acc["clean_id"], session_dir, enabled=startup_warmup_test)
+
+                res = post_tweet_with_smart_retry(page, target_text, target_img, account_name=acc["clean_id"], out_meta=test_meta)
                 if res == "success":
                     if target_img:
                         record_image_usage(target_img, acc["handle"])
@@ -2451,6 +3692,7 @@ def run_single_test(target_account: str, target_theme: str = ""):
                                 box_theme_src,
                                 state_key=theme_state_key,
                                 app_dir=get_app_dir(),
+                                excluded_themes=excluded_test_themes,
                             )
                     else:
                         update_excel_status(
@@ -2467,6 +3709,31 @@ def run_single_test(target_account: str, target_theme: str = ""):
                             )
                         except Exception as ps_err:
                             logger.warning(f"⚠️ [ポータブルセッション保存警告] {ps_err}")
+
+                    should_del_t, del_delay_t, del_max_cnt_t = resolve_post_delete_rule(
+                        excel_path,
+                        is_ai=bool(chosen_theme.get("is_ai")),
+                        row_delete_time=chosen_tweet.get("delete_time", ""),
+                    )
+                    if should_del_t:
+                        del_entry_t = enqueue_auto_delete(
+                            clean_id=acc["clean_id"],
+                            handle=acc["handle"],
+                            post_url=test_meta.get("post_url", ""),
+                            post_text=test_meta.get("posted_text", target_text),
+                            kind="ai" if chosen_theme.get("is_ai") else "fixed",
+                            delay_sec=del_delay_t,
+                            max_count=del_max_cnt_t,
+                            tweet_id=test_meta.get("tweet_id", ""),
+                        )
+                        logger.info(f"🗑️ [{acc['handle']}] テスト投稿の自動削除を予約 ({del_delay_t}秒後)")
+                        if del_delay_t <= 20:
+                            if not perform_idle_warmup_wait(page, del_delay_t, enabled=idle_warmup_test, handle=acc["handle"]):
+                                ok_dt, msg_dt = delete_x_post_with_wait(page, del_entry_t, acc["handle"], acc["clean_id"])
+                                if ok_dt:
+                                    _mark_auto_delete_entry(del_entry_t["id"], "deleted")
+                                else:
+                                    logger.warning(f"⏳ テスト投稿の即時自動削除は再試行キューへ残します: {msg_dt}")
                     logger.info("✅ 1件テスト投稿が完了しました！")
                 elif res == "aborted":
                     logger.info("🛑 テスト投稿を中断しました。")
@@ -2482,6 +3749,7 @@ def run_single_test(target_account: str, target_theme: str = ""):
                         context.close()
                     except Exception:
                         pass
+                _release_account_concurrency_guard(guard_path_t)
                 set_active_bot_profile(None)
     finally:
         switch_account_log(None)

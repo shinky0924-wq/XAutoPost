@@ -18,13 +18,28 @@ import {
   Bot,
   Shuffle,
   X,
+  Sliders,
+  ShieldAlert,
 } from 'lucide-react';
-import { AccountConfig, AI_ENGINES, ThemeSheet, TweetItem } from '../types';
+import {
+  AccountConfig,
+  AccountRuntimeSettings,
+  AI_ENGINES,
+  AiNgWordItem,
+  AutoDeleteRule,
+  ThemeSheet,
+  TweetItem,
+} from '../types';
 import {
   AI_PROMPT_PROFILE_DEFS,
+  AI_SKIP_SETTING_DEFS,
   createDefaultAiTheme,
+  DEFAULT_ACCOUNT_SETTINGS,
   DEFAULT_AI_MEMO,
+  DEFAULT_AI_NG_WORDS_LIST,
+  DEFAULT_AUTO_DELETE_RULES,
   DEFAULT_THEME_MEMO,
+  DETECTION_COUNTERMEASURE_DEFS,
   downloadAccountMultiTabExcel,
   getAccountThemes,
   parseExcelFile,
@@ -59,6 +74,57 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
   const [expanderSetSequential, setExpanderSetSequential] = useState(true);
   const [expanderCleanPrompt, setExpanderCleanPrompt] = useState(true);
   const [expanderReplaceRows, setExpanderReplaceRows] = useState(true);
+  const [showAutoDeleteModal, setShowAutoDeleteModal] = useState(false);
+  const [showAccountSettingsModal, setShowAccountSettingsModal] = useState(false);
+  const [showAiNgWordsModal, setShowAiNgWordsModal] = useState(false);
+  const [newNgWordDraft, setNewNgWordDraft] = useState('');
+  const [newNgMemoDraft, setNewNgMemoDraft] = useState('');
+
+  const autoDeleteRules: AutoDeleteRule[] = useMemo(() => {
+    const src = account.autoDeleteSettings;
+    if (src && src.length > 0) return src;
+    return DEFAULT_AUTO_DELETE_RULES.map((d) => ({ ...d }));
+  }, [account.autoDeleteSettings]);
+
+  const accountSettings: AccountRuntimeSettings = useMemo(
+    () => ({ ...DEFAULT_ACCOUNT_SETTINGS, ...(account.accountSettings || {}) }),
+    [account.accountSettings]
+  );
+
+  const aiNgWordsList: AiNgWordItem[] = useMemo(() => {
+    const src = account.aiNgWordsList;
+    if (src && src.length > 0) return src;
+    return DEFAULT_AI_NG_WORDS_LIST.map((d) => ({ ...d }));
+  }, [account.aiNgWordsList]);
+
+  const handleUpdateAutoDeleteRule = (kind: 'fixed' | 'ai', patch: Partial<AutoDeleteRule>) => {
+    if (!onUpdateAccount) return;
+    const next = autoDeleteRules.map((r) => (r.kind === kind ? { ...r, ...patch } : r));
+    onUpdateAccount({
+      ...account,
+      autoDeleteSettings: next,
+    });
+  };
+
+  const handleUpdateAccountSettings = (patch: Partial<AccountRuntimeSettings>) => {
+    if (!onUpdateAccount) return;
+    const next: AccountRuntimeSettings = { ...accountSettings, ...patch };
+    if (next.aiSkipWaitMax < next.aiSkipWaitMin) {
+      next.aiSkipWaitMax = next.aiSkipWaitMin;
+    }
+    onUpdateAccount({
+      ...account,
+      accountSettings: next,
+    });
+  };
+
+  const handleUpdateAiNgWordsList = (nextList: AiNgWordItem[]) => {
+    if (!onUpdateAccount) return;
+    onUpdateAccount({
+      ...account,
+      aiNgWordsList: nextList,
+    });
+  };
 
   const activeTheme = themes.find((t) => t.id === activeThemeId) || themes[0];
 
@@ -312,6 +378,9 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
         ...account,
         themes: res.themes,
         tweets: res.themes[0].tweets,
+        autoDeleteSettings: res.autoDeleteSettings ?? account.autoDeleteSettings,
+        accountSettings: res.accountSettings ?? account.accountSettings,
+        aiNgWordsList: res.aiNgWordsList ?? account.aiNgWordsList,
         intervalMinMinutes: res.settings?.intervalMinMinutes ?? account.intervalMinMinutes,
         intervalMaxMinutes: res.settings?.intervalMaxMinutes ?? account.intervalMaxMinutes,
         activeTimeStart: res.settings?.activeTimeStart ?? account.activeTimeStart,
@@ -427,6 +496,36 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
                 onChange={handleFileUpload}
               />
             </label>
+
+            <button
+              type="button"
+              onClick={() => setShowAutoDeleteModal(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-900/40 hover:bg-rose-800/60 text-rose-200 border border-rose-500/40 text-xs font-semibold transition cursor-pointer"
+              title="固定ポスト・AIポストの自動削除設定を編集"
+            >
+              <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+              自動ポスト削除設定
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowAccountSettingsModal(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-900/40 hover:bg-amber-800/60 text-amber-200 border border-amber-500/40 text-xs font-semibold transition cursor-pointer"
+              title="別シート「アカウント設定」（検知対策・再試行回数・スキップ時待機時間・DB登録）を編集"
+            >
+              <Sliders className="w-3.5 h-3.5 text-amber-400" />
+              再試行・スキップ設定
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowAiNgWordsModal(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-950/60 hover:bg-red-900/70 text-red-200 border border-red-500/40 text-xs font-semibold transition cursor-pointer"
+              title="別シート「AI出力NG語句」を編集"
+            >
+              <ShieldAlert className="w-3.5 h-3.5 text-red-400" />
+              AI出力NG語句 ({aiNgWordsList.filter((w) => w.enabled === 1).length})
+            </button>
 
             {!activeTheme.isAiPost && (
               <button
@@ -665,14 +764,15 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
           </div>
 
           <div className="overflow-x-auto border-t border-violet-800/40">
-            <table className="w-full text-xs border-collapse min-w-[880px]">
+            <table className="w-full text-xs border-collapse min-w-[1040px]">
               <thead>
                 <tr className="bg-[#312E81] text-white font-bold text-center text-[11px]">
-                  <th className="py-2 px-2 border border-indigo-500/40 w-52">AIエンジン (カンマ「,」で複数指定可)</th>
-                  <th className="py-2 px-2 border border-indigo-500/40 w-52">AIモデル名(空欄=自動 / ,で複数可)</th>
-                  <th className="py-2 px-2 border border-indigo-500/40 w-56">AIフォールバック候補(空欄=自動切替/off=切替なし)</th>
-                  <th className="py-2 px-2 border border-indigo-500/40 w-44">AI専用ウィンドウ連携(1=ON/0=OFF)</th>
-                  <th className="py-2 px-2 border border-indigo-500/40">AI APIキー / 接続URL (カンマ「,」で複数可)</th>
+                  <th className="py-2 px-2 border border-indigo-500/40 w-48">AIエンジン (カンマ「,」で複数指定可)</th>
+                  <th className="py-2 px-2 border border-indigo-500/40 w-44">AIモデル名(空欄=自動 / ,で複数可)</th>
+                  <th className="py-2 px-2 border border-indigo-500/40 w-48">AIフォールバック候補(空欄=自動切替/off=切替なし)</th>
+                  <th className="py-2 px-2 border border-indigo-500/40 w-40">AI専用ウィンドウ連携(1=ON/0=OFF)</th>
+                  <th className="py-2 px-2 border border-indigo-500/40 w-56">AI APIキー / 接続URL (カンマ「,」で複数可)</th>
+                  <th className="py-2 px-2 border border-indigo-500/40">ハッシュタグ(半角#出力 / ,複数時は順番)</th>
                 </tr>
               </thead>
               <tbody>
@@ -682,7 +782,7 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
                       type="text"
                       value={activeTheme.aiEngine || 'duckai'}
                       onChange={(e) => handleUpdateActiveTheme({ aiEngine: e.target.value })}
-                      placeholder="例: duckai, talkai, deepai"
+                      placeholder="例: duckai, gemini, venice"
                       className="w-full bg-transparent text-center font-bold text-[#312E81] placeholder-indigo-400/70 focus:bg-white focus:outline-none rounded py-1 px-1 font-mono"
                     />
                   </td>
@@ -723,14 +823,48 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
                       className="w-full bg-transparent text-left font-mono text-[#312E81] placeholder-indigo-400/70 focus:bg-white focus:outline-none rounded py-1 px-2"
                     />
                   </td>
+                  <td className="p-1.5 bg-[#EEF2FF] border border-indigo-300">
+                    <input
+                      type="text"
+                      value={activeTheme.aiHashtags || ''}
+                      onChange={(e) => handleUpdateActiveTheme({ aiHashtags: e.target.value })}
+                      placeholder="例: #朝活, #豆知識"
+                      className="w-full bg-transparent text-left font-mono text-[#312E81] placeholder-indigo-400/70 focus:bg-white focus:outline-none rounded py-1 px-2"
+                    />
+                  </td>
                 </tr>
               </tbody>
             </table>
           </div>
 
+          {/* 再試行・スキップ・NG語句は専用シートへ分離（ショートカットバー） */}
+          <div className="px-3 py-2 bg-amber-950/30 border-t border-amber-800/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-amber-200/90 font-medium">
+              ※ 同一AI再試行（{accountSettings.aiSameRetryEnabled ? `${accountSettings.aiSameRetryCount}回` : 'OFF'}）・スキップ時待機（{accountSettings.aiSkipWaitMin}〜{accountSettings.aiSkipWaitMax}分）・DB登録（{accountSettings.aiSkipDbEnabled ? 'ON' : 'OFF'}）・AI出力NG語句（{accountSettings.aiNgCheckEnabled ? `${aiNgWordsList.filter((w) => w.enabled === 1).length}件ON` : 'OFF'}）は専用シートで管理しています
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAccountSettingsModal(true)}
+                className="flex items-center gap-1 px-2.5 py-1 rounded bg-amber-700/80 hover:bg-amber-600 text-white font-bold text-[11px] cursor-pointer"
+              >
+                <Sliders className="w-3 h-3" />
+                アカウント設定シートを編集
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAiNgWordsModal(true)}
+                className="flex items-center gap-1 px-2.5 py-1 rounded bg-red-800/80 hover:bg-red-700 text-white font-bold text-[11px] cursor-pointer"
+              >
+                <ShieldAlert className="w-3 h-3" />
+                AI出力NG語句シートを編集
+              </button>
+            </div>
+          </div>
+
           <div className="px-3 py-2 bg-violet-950/40 border-t border-violet-800/40 flex flex-wrap items-center gap-1.5 text-[11px]">
             <span className="text-violet-200 font-bold mr-1">
-              クリックで複数追加/解除 (全18種・失敗時は次のAIへ自動切替):
+              クリックで複数追加/解除 (①不要7種 ➔ ②その他13種 / 失敗時は次のAIへ自動切替):
             </span>
             {AI_ENGINES.map((eng) => {
               const selectedList = String(activeTheme.aiEngine || 'duckai')
@@ -794,39 +928,73 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
             <div className="overflow-x-auto">
               <table className="w-full text-xs border-collapse min-w-[780px]">
                 <tbody>
-                  {AI_PROMPT_PROFILE_DEFS.map((def) => {
-                    const currentVal =
-                      (activeTheme as any)[def.key] !== undefined
-                        ? String((activeTheme as any)[def.key])
-                        : def.defaultValue;
-                    return (
-                      <tr key={def.key} className="border-b border-slate-200">
-                        <td
-                          className="w-56 p-2.5 font-bold text-slate-900 border-r border-slate-200 align-top whitespace-nowrap"
-                          style={{ backgroundColor: def.bgHex }}
-                        >
-                          {def.label}
-                          <div className="text-[10px] font-mono text-slate-500 mt-0.5 font-normal">
-                            # {def.label}
-                          </div>
-                        </td>
-                        <td className="p-2 bg-white border-r border-slate-200 align-top w-[48%]">
-                          <textarea
-                            rows={def.key === 'aiExamples' || def.key === 'aiNgRules' ? 3 : 2}
-                            value={currentVal}
-                            onChange={(e) =>
-                              handleUpdateActiveTheme({ [def.key]: e.target.value } as Partial<ThemeSheet>)
-                            }
-                            placeholder={`# ${def.label} の内容を入力（空欄で省略可）`}
-                            className="w-full bg-transparent text-xs text-slate-900 leading-relaxed focus:bg-indigo-50/40 focus:outline-none rounded p-1 resize-y"
-                          />
-                        </td>
-                        <td className="p-2.5 bg-white text-[11px] text-slate-600 leading-relaxed align-top">
-                          {def.description}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {activeTheme.customProfileRows && activeTheme.customProfileRows.length > 0
+                    ? activeTheme.customProfileRows.map((rowItem, idx) => {
+                        const bgHex = AI_PROMPT_PROFILE_DEFS[idx % AI_PROMPT_PROFILE_DEFS.length].bgHex;
+                        return (
+                          <tr key={`${rowItem.label}-${idx}`} className="border-b border-slate-200">
+                            <td
+                              className="w-56 p-2.5 font-bold text-slate-900 border-r border-slate-200 align-top whitespace-nowrap"
+                              style={{ backgroundColor: bgHex }}
+                            >
+                              {rowItem.label}
+                              <div className="text-[10px] font-mono text-slate-500 mt-0.5 font-normal">
+                                # {rowItem.label}
+                              </div>
+                            </td>
+                            <td className="p-2 bg-white border-r border-slate-200 align-top w-[48%]">
+                              <textarea
+                                rows={2}
+                                value={rowItem.value}
+                                onChange={(e) => {
+                                  const nextCustom = (activeTheme.customProfileRows || []).map((c, cIdx) =>
+                                    cIdx === idx ? { ...c, value: e.target.value } : c
+                                  );
+                                  handleUpdateActiveTheme({ customProfileRows: nextCustom });
+                                }}
+                                placeholder={`# ${rowItem.label} の内容を入力（空欄で省略可）`}
+                                className="w-full bg-transparent text-xs text-slate-900 leading-relaxed focus:bg-indigo-50/40 focus:outline-none rounded p-1 resize-y"
+                              />
+                            </td>
+                            <td className="p-2.5 bg-white text-[11px] text-slate-600 leading-relaxed align-top">
+                              {rowItem.desc || ''}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    : AI_PROMPT_PROFILE_DEFS.map((def) => {
+                        const currentVal =
+                          (activeTheme as any)[def.key] !== undefined
+                            ? String((activeTheme as any)[def.key])
+                            : def.defaultValue;
+                        return (
+                          <tr key={def.key} className="border-b border-slate-200">
+                            <td
+                              className="w-56 p-2.5 font-bold text-slate-900 border-r border-slate-200 align-top whitespace-nowrap"
+                              style={{ backgroundColor: def.bgHex }}
+                            >
+                              {def.label}
+                              <div className="text-[10px] font-mono text-slate-500 mt-0.5 font-normal">
+                                # {def.label}
+                              </div>
+                            </td>
+                            <td className="p-2 bg-white border-r border-slate-200 align-top w-[48%]">
+                              <textarea
+                                rows={def.key === 'aiExamples' || def.key === 'aiNgRules' ? 3 : 2}
+                                value={currentVal}
+                                onChange={(e) =>
+                                  handleUpdateActiveTheme({ [def.key]: e.target.value } as Partial<ThemeSheet>)
+                                }
+                                placeholder={`# ${def.label} の内容を入力（空欄で省略可）`}
+                                className="w-full bg-transparent text-xs text-slate-900 leading-relaxed focus:bg-indigo-50/40 focus:outline-none rounded p-1 resize-y"
+                              />
+                            </td>
+                            <td className="p-2.5 bg-white text-[11px] text-slate-600 leading-relaxed align-top">
+                              {def.description}
+                            </td>
+                          </tr>
+                        );
+                      })}
                 </tbody>
               </table>
             </div>
@@ -974,13 +1142,18 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
                 <th className="py-2.5 px-3 w-36 text-center">
                   {activeTheme.isAiPost ? '最終生成日時' : '投稿日時'}
                 </th>
+                {!activeTheme.isAiPost && (
+                  <th className="py-2.5 px-3 min-w-[130px] bg-[#B45309] text-white text-center">
+                    削除時間
+                  </th>
+                )}
                 <th className="py-2.5 px-3 w-14 text-center">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-800/60 font-sans">
               {activeTheme.tweets.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-8 text-center text-neutral-500">
+                  <td colSpan={activeTheme.isAiPost ? 7 : 8} className="py-8 text-center text-neutral-500">
                     登録されたツイートがありません。「ツイート追加」ボタンから登録してください。
                   </td>
                 </tr>
@@ -1116,6 +1289,19 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
                           <span className="text-neutral-600">-</span>
                         )}
                       </td>
+
+                      {/* 削除時間（固定ポスト個別指定） */}
+                      {!activeTheme.isAiPost && (
+                        <td className="py-2.5 px-3 align-top bg-amber-950/10">
+                          <input
+                            type="text"
+                            value={tweet.delete_time || ''}
+                            onChange={(e) => handleCellChange(tweet.id, 'delete_time', e.target.value)}
+                            placeholder="空欄=自動削除設定"
+                            className="w-full bg-neutral-950/90 border border-amber-500/30 rounded-lg py-1.5 px-2 text-xs text-center font-mono text-amber-200 placeholder-neutral-600 focus:border-amber-400 focus:outline-none"
+                          />
+                        </td>
+                      )}
 
                       {/* 操作 */}
                       <td className="py-3 px-3 text-center align-top">
@@ -1268,6 +1454,419 @@ export const ExcelSheetEditor: React.FC<ExcelSheetEditorProps> = ({
                 className="px-4 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-40 text-white font-bold text-xs cursor-pointer"
               >
                 {expanderPreview.prompts.length}件を交互順で反映
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showAutoDeleteModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="bg-neutral-900 border border-rose-500/40 rounded-xl w-full max-w-4xl shadow-2xl overflow-hidden">
+            <div className="px-4 py-3 bg-rose-950/50 border-b border-rose-800/60 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-bold text-rose-200">
+                <Trash2 className="w-4 h-4 text-rose-400" />
+                自動ポスト削除設定（シート「自動削除設定」へ保存）
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAutoDeleteModal(false)}
+                className="p-1 text-neutral-400 hover:text-white rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 text-xs">
+              <p className="text-neutral-300 leading-relaxed">
+                投稿後に指定時間経過で自動的に自分の投稿を削除します。固定ポストの各行で「削除時間」が空欄のときは下の「固定ポスト自動削除」、AIポストは「AIポスト自動削除」の設定が適用されます。
+              </p>
+              <div className="overflow-x-auto border border-neutral-800 rounded-lg">
+                <table className="w-full text-xs border-collapse min-w-[780px]">
+                  <thead>
+                    <tr className="bg-slate-800 text-white text-center font-bold">
+                      <th className="py-2 px-3 border border-slate-700 w-44">自動削除アクション</th>
+                      <th className="py-2 px-3 border border-slate-700">対象説明</th>
+                      <th className="py-2 px-2 border border-slate-700 bg-rose-900 w-32">自動削除(1/0)</th>
+                      <th className="py-2 px-2 border border-slate-700 bg-teal-800 w-24">最小時間</th>
+                      <th className="py-2 px-2 border border-slate-700 bg-teal-800 w-24">最大時間</th>
+                      <th className="py-2 px-2 border border-slate-700 bg-sky-800 w-28">最大件数(0=全)</th>
+                      <th className="py-2 px-2 border border-slate-700 bg-amber-700 w-24">時間単位</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {autoDeleteRules.map((rule) => (
+                      <tr key={rule.kind} className="border-t border-neutral-800 bg-neutral-950/60">
+                        <td className="p-2.5 font-bold text-neutral-100 border-r border-neutral-800">
+                          {rule.action}
+                        </td>
+                        <td className="p-2.5 text-neutral-400 border-r border-neutral-800">
+                          {rule.description}
+                        </td>
+                        <td className="p-2 text-center border-r border-neutral-800 bg-rose-950/20">
+                          <select
+                            value={rule.enabled}
+                            onChange={(e) =>
+                              handleUpdateAutoDeleteRule(rule.kind, { enabled: Number(e.target.value) === 1 ? 1 : 0 })
+                            }
+                            className="w-full bg-neutral-900 border border-rose-500/40 rounded py-1 px-2 text-center font-bold text-rose-200 cursor-pointer"
+                          >
+                            <option value={1}>1 (ON)</option>
+                            <option value={0}>0 (OFF)</option>
+                          </select>
+                        </td>
+                        <td className="p-2 text-center border-r border-neutral-800 bg-teal-950/20">
+                          <input
+                            type="number"
+                            min={0}
+                            value={rule.minTime}
+                            onChange={(e) =>
+                              handleUpdateAutoDeleteRule(rule.kind, {
+                                minTime: Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                            className="w-full bg-neutral-900 border border-teal-500/40 rounded py-1 px-2 text-center font-mono font-bold text-teal-200"
+                          />
+                        </td>
+                        <td className="p-2 text-center border-r border-neutral-800 bg-teal-950/20">
+                          <input
+                            type="number"
+                            min={0}
+                            value={rule.maxTime}
+                            onChange={(e) =>
+                              handleUpdateAutoDeleteRule(rule.kind, {
+                                maxTime: Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                            className="w-full bg-neutral-900 border border-teal-500/40 rounded py-1 px-2 text-center font-mono font-bold text-teal-200"
+                          />
+                        </td>
+                        <td className="p-2 text-center border-r border-neutral-800 bg-sky-950/20">
+                          <input
+                            type="number"
+                            min={0}
+                            value={rule.maxCount}
+                            onChange={(e) =>
+                              handleUpdateAutoDeleteRule(rule.kind, {
+                                maxCount: Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                            className="w-full bg-neutral-900 border border-sky-500/40 rounded py-1 px-2 text-center font-mono font-bold text-sky-200"
+                          />
+                        </td>
+                        <td className="p-2 text-center bg-amber-950/20">
+                          <select
+                            value={rule.unit}
+                            onChange={(e) =>
+                              handleUpdateAutoDeleteRule(rule.kind, {
+                                unit: e.target.value as '分' | '秒' | '時間',
+                              })
+                            }
+                            className="w-full bg-neutral-900 border border-amber-500/40 rounded py-1 px-2 text-center font-bold text-amber-200 cursor-pointer"
+                          >
+                            <option value="分">分</option>
+                            <option value="秒">秒</option>
+                            <option value="時間">時間</option>
+                          </select>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div className="px-4 py-3 bg-neutral-950/80 border-t border-neutral-800 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowAutoDeleteModal(false)}
+                className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs cursor-pointer"
+              >
+                閉じる
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showAccountSettingsModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="bg-neutral-900 border border-amber-500/40 rounded-xl w-full max-w-5xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-4 py-3 bg-amber-950/60 border-b border-amber-800/60 flex items-center justify-between flex-shrink-0">
+              <div className="flex items-center gap-2 text-sm font-bold text-amber-200">
+                <Sliders className="w-4 h-4 text-amber-400" />
+                アカウント設定（シート「アカウント設定」へ保存）
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAccountSettingsModal(false)}
+                className="p-1 text-neutral-400 hover:text-white rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-4 text-xs overflow-y-auto">
+              {/* Section 1: 検知・ログアウト対策設定 */}
+              <div className="border border-indigo-700/50 rounded-lg overflow-hidden">
+                <div className="bg-[#1E1B4B] px-3 py-2 font-bold text-white">
+                  【検知・ログアウト対策設定（ブラウザ環境＆ウォームアップ）】
+                </div>
+                <table className="w-full border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-800 text-white font-bold">
+                      <th className="py-2 px-3 text-left border-b border-slate-700 w-64">検知対策項目</th>
+                      <th className="py-2 px-3 text-right bg-[#312E81] border-b border-slate-700 w-36">設定値 (1=ON/0=OFF)</th>
+                      <th className="py-2 px-3 text-left border-b border-slate-700">機能の説明・動作仕様</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {DETECTION_COUNTERMEASURE_DEFS.map((d) => {
+                      const val = accountSettings[d.key];
+                      return (
+                        <tr key={d.key} className="border-t border-neutral-800 bg-neutral-950/70">
+                          <td className="p-2.5 font-semibold text-indigo-200 border-r border-neutral-800 bg-indigo-950/30">
+                            {d.label}
+                          </td>
+                          <td className="p-2 border-r border-neutral-800 text-right">
+                            <select
+                              value={val}
+                              onChange={(e) =>
+                                handleUpdateAccountSettings({ [d.key]: Number(e.target.value) === 0 ? 0 : 1 } as any)
+                              }
+                              className="w-full bg-neutral-900 border border-indigo-500/40 rounded py-1 px-2 text-right font-bold text-amber-100 cursor-pointer"
+                            >
+                              <option value={1}>1=ON</option>
+                              <option value={0}>0=OFF</option>
+                            </select>
+                          </td>
+                          <td className="p-2.5 text-neutral-300 leading-relaxed">{d.description}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Section 2: AI生成・スキップ時動作設定 */}
+              <div className="border border-amber-700/50 rounded-lg overflow-hidden">
+                <div className="bg-[#7C2D12] px-3 py-2 font-bold text-white">
+                  【AI生成・スキップ時動作設定（再試行回数・スキップ時待機時間・DB登録）】
+                </div>
+                <table className="w-full border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-800 text-white font-bold">
+                      <th className="py-2 px-3 text-left border-b border-slate-700 w-64">スキップ・再試行項目</th>
+                      <th className="py-2 px-3 text-right bg-[#9A3412] border-b border-slate-700 w-36">設定値</th>
+                      <th className="py-2 px-3 text-left border-b border-slate-700">機能の説明・動作仕様</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {AI_SKIP_SETTING_DEFS.map((d) => {
+                      const val = accountSettings[d.key];
+                      return (
+                        <tr key={d.key} className="border-t border-neutral-800 bg-neutral-950/70">
+                          <td className="p-2.5 font-semibold text-amber-200 border-r border-neutral-800 bg-amber-950/25">
+                            {d.label}
+                          </td>
+                          <td className="p-2 border-r border-neutral-800 text-right">
+                            {d.type === 'flag' ? (
+                              <select
+                                value={val}
+                                onChange={(e) =>
+                                  handleUpdateAccountSettings({ [d.key]: Number(e.target.value) === 0 ? 0 : 1 } as any)
+                                }
+                                className="w-full bg-neutral-900 border border-amber-500/40 rounded py-1 px-2 text-right font-bold text-amber-100 cursor-pointer"
+                              >
+                                <option value={1}>1=ON</option>
+                                <option value={0}>0=OFF</option>
+                              </select>
+                            ) : d.type === 'int' ? (
+                              <input
+                                type="number"
+                                min={1}
+                                max={10}
+                                value={val}
+                                onChange={(e) =>
+                                  handleUpdateAccountSettings({
+                                    [d.key]: Math.max(1, Math.min(10, Math.round(Number(e.target.value) || 3))),
+                                  } as any)
+                                }
+                                className="w-full bg-neutral-900 border border-amber-500/40 rounded py-1 px-2 text-right font-mono font-bold text-amber-200"
+                              />
+                            ) : (
+                              <input
+                                type="number"
+                                min={0}
+                                step={0.5}
+                                value={val}
+                                onChange={(e) =>
+                                  handleUpdateAccountSettings({
+                                    [d.key]: Math.max(0, Number(e.target.value) || 0),
+                                  } as any)
+                                }
+                                className="w-full bg-neutral-900 border border-amber-500/40 rounded py-1 px-2 text-right font-mono font-bold text-amber-200"
+                              />
+                            )}
+                          </td>
+                          <td className="p-2.5 text-neutral-300 leading-relaxed">{d.description}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div className="px-4 py-3 bg-neutral-950/80 border-t border-neutral-800 flex justify-end flex-shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowAccountSettingsModal(false)}
+                className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs cursor-pointer"
+              >
+                閉じる
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showAiNgWordsModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="bg-neutral-900 border border-red-500/40 rounded-xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-4 py-3 bg-red-950/60 border-b border-red-800/60 flex items-center justify-between flex-shrink-0">
+              <div className="flex items-center gap-2 text-sm font-bold text-red-200">
+                <ShieldAlert className="w-4 h-4 text-red-400" />
+                AI出力NG語句（シート「AI出力NG語句」へ保存）
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAiNgWordsModal(false)}
+                className="p-1 text-neutral-400 hover:text-white rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 text-xs overflow-y-auto">
+              <div className="flex flex-wrap items-center gap-2 bg-neutral-950 border border-neutral-800 p-2.5 rounded-lg">
+                <input
+                  type="text"
+                  value={newNgWordDraft}
+                  onChange={(e) => setNewNgWordDraft(e.target.value)}
+                  placeholder="新しいNG語句を入力（例: お手伝いできません）"
+                  className="flex-1 min-w-[200px] bg-neutral-900 border border-red-500/30 rounded px-2.5 py-1.5 text-neutral-100 focus:border-red-400 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={newNgMemoDraft}
+                  onChange={(e) => setNewNgMemoDraft(e.target.value)}
+                  placeholder="メモ・備考（任意）"
+                  className="w-52 bg-neutral-900 border border-neutral-700 rounded px-2.5 py-1.5 text-neutral-200 focus:border-red-400 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const w = newNgWordDraft.trim();
+                    if (!w) return;
+                    handleUpdateAiNgWordsList([
+                      ...aiNgWordsList,
+                      { word: w, enabled: 1, memo: newNgMemoDraft.trim() },
+                    ]);
+                    setNewNgWordDraft('');
+                    setNewNgMemoDraft('');
+                  }}
+                  className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
+                >
+                  ＋ 追加
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const existing = new Set(aiNgWordsList.map((r) => r.word.trim().toLowerCase()));
+                    const merged = [...aiNgWordsList];
+                    DEFAULT_AI_NG_WORDS_LIST.forEach((d) => {
+                      if (!existing.has(d.word.trim().toLowerCase())) {
+                        merged.push({ ...d });
+                      }
+                    });
+                    handleUpdateAiNgWordsList(merged);
+                  }}
+                  className="px-3 py-1.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 cursor-pointer"
+                >
+                  既定11件を補完
+                </button>
+              </div>
+
+              <div className="border border-neutral-800 rounded-lg overflow-hidden">
+                <table className="w-full border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#991B1B] text-white font-bold">
+                      <th className="py-2 px-3 text-left border-r border-red-800">NG語句（AI出力に含まれたらスキップ）</th>
+                      <th className="py-2 px-3 text-center border-r border-red-800 w-36">有効(1=ON/0=OFF)</th>
+                      <th className="py-2 px-3 text-left border-r border-red-800">メモ・備考</th>
+                      <th className="py-2 px-2 text-center w-14">削除</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {aiNgWordsList.map((item, idx) => (
+                      <tr key={idx} className="border-t border-neutral-800 bg-neutral-950/60">
+                        <td className="p-1.5 border-r border-neutral-800 bg-red-950/15">
+                          <input
+                            type="text"
+                            value={item.word}
+                            onChange={(e) => {
+                              const next = [...aiNgWordsList];
+                              next[idx] = { ...item, word: e.target.value };
+                              handleUpdateAiNgWordsList(next);
+                            }}
+                            className="w-full bg-transparent text-neutral-100 px-2 py-1 rounded focus:bg-neutral-900 focus:outline-none"
+                          />
+                        </td>
+                        <td className="p-1.5 border-r border-neutral-800 text-center">
+                          <select
+                            value={item.enabled}
+                            onChange={(e) => {
+                              const next = [...aiNgWordsList];
+                              next[idx] = { ...item, enabled: Number(e.target.value) === 0 ? 0 : 1 };
+                              handleUpdateAiNgWordsList(next);
+                            }}
+                            className="w-full bg-neutral-900 border border-red-500/30 rounded py-1 px-2 text-right font-bold text-red-100 cursor-pointer"
+                          >
+                            <option value={1}>1=ON</option>
+                            <option value={0}>0=OFF</option>
+                          </select>
+                        </td>
+                        <td className="p-1.5 border-r border-neutral-800">
+                          <input
+                            type="text"
+                            value={item.memo}
+                            onChange={(e) => {
+                              const next = [...aiNgWordsList];
+                              next[idx] = { ...item, memo: e.target.value };
+                              handleUpdateAiNgWordsList(next);
+                            }}
+                            className="w-full bg-transparent text-neutral-300 px-2 py-1 rounded focus:bg-neutral-900 focus:outline-none"
+                          />
+                        </td>
+                        <td className="p-1.5 text-center">
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateAiNgWordsList(aiNgWordsList.filter((_, i) => i !== idx))}
+                            className="p-1 text-neutral-500 hover:text-red-400 cursor-pointer"
+                            title="削除"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div className="px-4 py-3 bg-neutral-950/80 border-t border-neutral-800 flex justify-end flex-shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowAiNgWordsModal(false)}
+                className="px-4 py-1.5 rounded-lg bg-red-700 hover:bg-red-600 text-white font-bold text-xs cursor-pointer"
+              >
+                閉じる
               </button>
             </div>
           </div>

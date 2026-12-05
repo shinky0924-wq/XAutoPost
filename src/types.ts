@@ -6,19 +6,23 @@ export interface TweetItem {
   status: 'pending' | 'posted' | 'failed' | 'skipped';
   posted_at?: string;
   error_message?: string;
+  delete_time?: string; // e.g. "30分", "10秒", "1時間" (空欄時は自動削除設定に従う)
 }
 
 export const AI_ENGINES = [
+  // ① ログイン・API不要グループ（常時候補 7種）
   'duckai',
-  'talkai',
-  'deepai',
-  'venice',
-  'groq',
   'gemini',
+  'venice',
+  'plai',
+  'deepai',
+  'copilot',
+  'pollinations',
+  // ② その他（APIキー設定済み / ローカル起動中 / 開いているタブのみ対象）
+  'groq',
   'chatgpt',
   'grok',
   'claude',
-  'copilot',
   'perplexity',
   'deepseek',
   'qwen',
@@ -30,6 +34,37 @@ export const AI_ENGINES = [
 ] as const;
 
 export type AiEngine = (typeof AI_ENGINES)[number];
+
+export interface AutoDeleteRule {
+  kind: 'fixed' | 'ai';
+  action: string;
+  description: string;
+  enabled: 0 | 1;
+  minTime: number;
+  maxTime: number;
+  maxCount: number;
+  unit: '分' | '秒' | '時間';
+}
+
+export interface AccountRuntimeSettings {
+  showBrowser: 0 | 1;
+  concurrentGuard: 0 | 1;
+  stealthEnv: 0 | 1;
+  startupWarmup: 0 | 1;
+  idleWarmup: 0 | 1;
+  aiSameRetryEnabled: 0 | 1;
+  aiSameRetryCount: number;
+  aiSkipWaitMin: number;
+  aiSkipWaitMax: number;
+  aiSkipDbEnabled: 0 | 1;
+  aiNgCheckEnabled: 0 | 1;
+}
+
+export interface AiNgWordItem {
+  word: string;
+  enabled: 0 | 1;
+  memo: string;
+}
 
 export interface ThemeSheet {
   id: string;
@@ -43,11 +78,18 @@ export interface ThemeSheet {
   tweets: TweetItem[];
   // AIポスト専用設定（固定ポストとは完全分離）
   isAiPost?: boolean;
-  aiEngine?: string; // 単体またはカンマ区切り複数指定 (例: "groq, gemini, duckai")
+  aiEngine?: string; // 単体またはカンマ区切り複数指定 (例: "duckai, gemini, venice")
   aiModel?: string; // 空欄=既定モデル自動 / カンマ区切り複数可
   aiFallback?: string; // 空欄=自動切替 / off=切替なし / カンマ区切り複数可
   aiWindowLink?: '1' | '0'; // 1=ON / 0=OFF
   aiApiOrUrl?: string; // APIキー / 接続URL (カンマ区切り複数可)
+  aiHashtags?: string; // 半角#ハッシュタグ (,複数時は順番)
+  aiSameRetryEnabled?: '1' | '0'; // 同一AIリトライ (1=ON / 0=OFF)
+  aiNgWords?: string; // NG語句 (,・改行区切り / 出力時スキップ)
+  aiSameRetryCount?: number; // 同一AIリトライ回数 (デフォルト3)
+  aiSkipWaitRange?: string; // スキップ時待機時間 (例: "10~30分")
+  aiSkipDbEnabled?: '1' | '0'; // スキップ時DB登録 (1=ON / 0=OFF)
+  customProfileRows?: Array<{ label: string; value: string; desc?: string }>;
   // AIプロンプト構成項目（AIへは「# 番号. 項目名」形式で送信）
   aiRolePurpose?: string;
   aiPersona?: string;
@@ -97,6 +139,12 @@ export interface AccountConfig {
   tweets: TweetItem[];
   // テーマ別シート一覧（各シートが独立したテーマ＆設定を持つ）
   themes?: ThemeSheet[];
+  // 自動ポスト削除設定（固定・AI別）
+  autoDeleteSettings?: AutoDeleteRule[];
+  // アカウント設定（検知対策＆AI生成・スキップ時動作）
+  accountSettings?: AccountRuntimeSettings;
+  // AI出力NG語句シート一覧
+  aiNgWordsList?: AiNgWordItem[];
   // 提案1: 1窓・順番交代ローテーション個別設定（省略時は全体設定に準拠）
   actionsPerBatch?: number; // 1アカウントの1回の巡回で処理する件数 (例: 3)
   dmTargets?: DmTargetItem[];

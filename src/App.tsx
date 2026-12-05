@@ -24,6 +24,7 @@ function backfillAiPromptFields(list: AccountConfig[]): AccountConfig[] {
     let changed = false;
     const nextThemes = acc.themes.map((th) => {
       if (!th.isAiPost && !th.name.toLowerCase().startsWith('aiポスト')) return th;
+      if (th.customProfileRows && th.customProfileRows.length > 0) return th;
       if (
         th.aiRolePurpose !== undefined &&
         th.aiPersona !== undefined &&

@@ -29,7 +29,152 @@ DEFAULT_MEMO = (
     "投稿モード: 0=上から順 / 1=ランダム (数字だけでもOK) ｜ "
     "下のシートを追加・複製するとテーマ別に管理できます"
 )
-TWEET_HEADERS = ["No", "ツイート文章", "投稿時間", "画像パス", "ステータス", "投稿日時"]
+TWEET_HEADERS = ["No", "ツイート文章", "投稿時間", "画像パス", "ステータス", "投稿日時", "削除時間"]
+
+AUTO_DELETE_SHEET_NAME = "自動削除設定"
+ACCOUNT_SETTINGS_SHEET_NAME = "アカウント設定"
+AI_NG_WORDS_SHEET_NAME = "AI出力NG語句"
+LEGACY_IGNORED_SHEETS = {
+    "設定",
+    "日常ツイート",
+    AUTO_DELETE_SHEET_NAME,
+    ACCOUNT_SETTINGS_SHEET_NAME,
+    AI_NG_WORDS_SHEET_NAME,
+}
+
+AUTO_DELETE_HEADERS = [
+    "自動削除アクション",
+    "対象説明",
+    "自動削除(1=ON/0=OFF)",
+    "削除までの最小時間",
+    "削除までの最大時間",
+    "1回の最大削除件数(0=全件)",
+    "時間単位(分/秒/時間)",
+]
+
+DEFAULT_AUTO_DELETE_ROWS = [
+    {
+        "kind": "fixed",
+        "action": "固定ポスト自動削除",
+        "description": "固定ポスト（基本・各テーマシート）投稿後の自動削除（※各行「削除時間」空欄時に適用）",
+        "enabled": 0,
+        "min_time": 30,
+        "max_time": 60,
+        "max_count": 0,
+        "unit": "分",
+    },
+    {
+        "kind": "ai",
+        "action": "AIポスト自動削除",
+        "description": "AIポスト投稿後の自動削除（1=ONでAI生成投稿を自動削除）",
+        "enabled": 1,
+        "min_time": 1,
+        "max_time": 10,
+        "max_count": 0,
+        "unit": "秒",
+    },
+]
+
+DEFAULT_ACCOUNT_SETTINGS = {
+    "show_browser": 1,
+    "concurrent_guard": 1,
+    "stealth_env": 1,
+    "startup_warmup": 1,
+    "idle_warmup": 1,
+    "ai_same_retry_enabled": 1,
+    "ai_same_retry_count": 3,
+    "ai_skip_wait_min": 0.0,
+    "ai_skip_wait_max": 0.0,
+    "ai_skip_db_enabled": 0,
+    "ai_ng_check_enabled": 1,
+}
+
+DETECTION_COUNTERMEASURE_DEFS = [
+    (
+        "show_browser",
+        "画面表示(1=ON/0=OFF)",
+        "ブラウザ画面を表示して操作する設定です。1=ON: 通常のChrome画面を表示（人間らしい操作に見え、Bot検知・再ログイン要求対策に推奨） / 0=OFF: 画面を出さず裏で動作（軽量ですが検知リスクが上がります）",
+    ),
+    (
+        "concurrent_guard",
+        "同時稼働ガード(1=ON/0=OFF)",
+        "同じアカウントの二重起動・他PCとの同時稼働を防ぐ機能です。1=ON: 同一PCでの重複起動や共有フォルダ経由の別PC同時ログインを自動ブロックし、強制ログアウトやロックを防止 / 0=OFF: 競合チェックを行わず起動",
+    ),
+    (
+        "stealth_env",
+        "ステルス・環境整合(1=ON/0=OFF)",
+        "X側の自動化検知・環境不一致ログアウトを防ぐ保護機能です。1=ON: タイムゾーンを日本(Asia/Tokyo)に固定し、WebDriver痕跡隠し・WebRTCのIP漏れ防止・アカウントごとの自然な画面サイズ維持を実施 / 0=OFF: 標準ブラウザのまま動作",
+    ),
+    (
+        "startup_warmup",
+        "起動時ウォームアップ(1=ON/0=OFF)",
+        "アプリ（ブラウザ）起動・アカウント切替直後にホームタイムラインを人間のように閲覧・スクロールする慣らし運転機能です（通常約5〜8秒 / 別PC移行ZIP直後は約10〜15秒）。1=ON: 起動直後に自動でタイムライン閲覧し、いきなりDM/リプを連発することによる検知・再ログイン要求を防止（推奨） / 0=OFF: 起動時の閲覧をスキップ",
+    ),
+    (
+        "idle_warmup",
+        "待機中ウォームアップ(1=ON/0=OFF)",
+        "ターゲット間のランダム待機中（8秒以上の待機時）にホームタイムラインを自然に閲覧・スクロールする慣らし運転機能です。1=ON: 待機時間を増やさず本来の待機枠の中でタイムラインを閲覧し、人間らしい操作リズムを維持（推奨） / 0=OFF: 待機中は画面を動かさず待機のみ実施",
+    ),
+]
+
+AI_SKIP_SETTING_DEFS = [
+    (
+        "ai_same_retry_enabled",
+        "生成不可時・同一AI再試行(1=ON/0=OFF)",
+        "onoff",
+        "AIが生成拒否・空欄・エラーを返した際、スキップする前に同じAIへ再送信するか設定します。1=ON: 下の「同一AI再試行回数」まで再試行して不可ならスキップ（推奨） / 0=OFF: 再試行せず1回で即スキップ",
+    ),
+    (
+        "ai_same_retry_count",
+        "同一AI再試行回数(回)",
+        "int",
+        "上の「同一AI再試行」が1=ONの時、同じAIへ最大何回まで文章を投げて生成できなければスキップするか指定します（初期値: 3回 / 3回連続で生成不可の場合のみスキップ）",
+    ),
+    (
+        "ai_skip_wait_min",
+        "スキップ時待機時間最小(分)",
+        "float",
+        "ターゲットをスキップした後に次のターゲットへ進むまでの最短待機時間（分単位）です。0=待機なしで即次へ（例: 1〜3分なら「1」を入力 / 小数0.5分=30秒も指定可）",
+    ),
+    (
+        "ai_skip_wait_max",
+        "スキップ時待機時間最大(分)",
+        "float",
+        "ターゲットをスキップした後に次のターゲットへ進むまでの最長待機時間（分単位）です。最小〜最大の間でランダム待機します（最小・最大とも0なら待機なしで即次へ）",
+    ),
+    (
+        "ai_skip_db_enabled",
+        "スキップ時DB登録(1=ON/0=OFF)",
+        "onoff",
+        "ターゲットをスキップした際、重複防止DBへ履歴登録するか指定します。0=OFF: DB登録しない（初期値:次回以降も対象として再試行可） / 1=ON: スキップ対象もDB登録して以後の巡回から除外",
+    ),
+    (
+        "ai_ng_check_enabled",
+        "AI出力NG語句チェック(1=ON/0=OFF)",
+        "onoff",
+        "AIが生成した文章に「AI出力NG語句」シートで有効(1=ON)になっている語句が含まれていた場合、送信せずスキップします（同一AI再試行ON時は指定回数再試行後にスキップ）。",
+    ),
+]
+
+AI_NG_WORDS_HEADERS = [
+    "NG語句（AI出力に含まれたらスキップ）",
+    "有効(1=ON/0=OFF)",
+    "メモ・備考",
+]
+
+DEFAULT_AI_NG_WORDS_ROWS = [
+    {"word": "この投稿者に向けて", "enabled": 1, "memo": "AI作成拒否の定型前置き"},
+    {"word": "作成することはできません", "enabled": 1, "memo": "AI作成拒否文"},
+    {"word": "できかねます", "enabled": 1, "memo": "AI拒否表現"},
+    {"word": "成人確認を徹底し", "enabled": 1, "memo": "AI倫理ガイドライン定型文"},
+    {"word": "法令順守について事実だけを明示", "enabled": 1, "memo": "AI倫理ガイドライン定型文"},
+    {"word": "お答えできません", "enabled": 1, "memo": "AIリクエスト拒否"},
+    {"word": "控えさせていただきます", "enabled": 1, "memo": "AI作成拒否表現"},
+    {"word": "ポリシーに反する", "enabled": 1, "memo": "AIポリシー違反警告"},
+    {"word": "ガイドラインに違反", "enabled": 1, "memo": "AIガイドライン警告"},
+    {"word": "I cannot create", "enabled": 1, "memo": "英語AI作成拒否"},
+    {"word": "I'm sorry, but", "enabled": 1, "memo": "英語AI拒否前置き"},
+]
 
 AI_BASIC_HEADERS = ["実行時間", "曜日", "ポスト間隔", "投稿モード", "有効/無効", "メモ"]
 AI_ENGINE_HEADERS = [
@@ -40,12 +185,23 @@ AI_ENGINE_HEADERS = [
     "AI APIキー / 接続URL",
     "ハッシュタグ(半角#出力 / ,複数時は順番)",
 ]
+AI_SKIP_CONTROL_HEADERS = [
+    "同一AIリトライ(1=ON/0=OFF)",
+    "NG語句(,・改行区切り / 出力時スキップ)",
+    "同一AIリトライ回数",
+    "スキップ時待機時間(〇分～〇分)",
+    "スキップ時DB登録(1=ON/0=OFF)",
+    "拒否/NG時動作ルール",
+]
+DEFAULT_AI_SKIP_WAIT_RANGE = "0~0分"
+DEFAULT_AI_RETRY_COUNT = 3
+DEFAULT_AI_SKIP_RULE_MEMO = "ポリシー拒否・NG語句時は同一AI再試行後にスキップ"
 AI_PROMPT_HEADERS = ["No", "AIプロンプト / 個別テーマ指示（空欄時は上の作成手順を使用）", "投稿時間", "画像パス", "有効/無効", "最終生成日時"]
 DEFAULT_AI_MEMO = "例: フレンドリーで共感されやすい口調・絵文字1〜2個・ハッシュタグは1個まで（カンマ区切りでエンジン・モデル・API複数指定＆失敗時自動切替に対応）"
 AI_ENGINE_LIST_GUIDE = (
-    "【ログイン不要(優先): duckai / talkai / deepai / venice】｜【API・要ログイン(14種): groq / gemini / "
-    "chatgpt / grok / claude / copilot / perplexity / deepseek / qwen / mistral / openrouter / ollama / lmstudio / chrome_builtin】\n"
-    "【カンマ(,)複数指定・自動切替】例) エンジン: duckai, talkai, deepai ／ 失敗時はログイン不要サイト優先で自動切替"
+    "【①ログイン・API不要(7種): duckai ➔ gemini ➔ venice ➔ plai ➔ deepai ➔ copilot ➔ pollinations】\n"
+    "【②その他(API設定済・ローカル起動中・開いているタブのみ/13種): groq ➔ gemini ➔ chatgpt ➔ grok ➔ claude ➔ perplexity ➔ deepseek ➔ qwen ➔ mistral ➔ openrouter ➔ ollama ➔ lmstudio ➔ chrome_builtin】\n"
+    "※①の後に②へ移行 / geminiにAPIキー設定時はAPI実行しAPIエラー時はAI専用窓のWeb版へ自動フォールバック（リトライ・スキップ・NG語句は「アカウント設定」「AI出力NG語句」シートで設定）"
 )
 
 LEGACY_DEFAULT_EXAMPLES = (
@@ -222,12 +378,110 @@ def _extract_legacy_settings(wb) -> dict:
     return res
 
 
+def _parse_active_flag_str(raw_val, default: str = "有効") -> str:
+    s = _norm(raw_val)
+    if not s:
+        return default
+    low = s.lower()
+    if low in ("無効", "停止", "off", "false", "0", "disable", "disabled", "no", "×", "✕"):
+        return "無効"
+    if low in ("有効", "on", "true", "1", "enable", "enabled", "yes", "○", "◯"):
+        return "有効"
+    return default
+
+
+def _parse_banner_settings_dynamic(ws, settings: dict) -> bool:
+    """Row 1 のヘッダー名を動的スキャンして Row 2 の設定値を読む（D/E列ズレ防止）"""
+    if not _is_theme_settings_row(ws):
+        return False
+
+    max_c = min(max(ws.max_column, 6), 12)
+    col_map: dict[str, int] = {}
+    for c in range(1, max_c + 1):
+        h = _norm(ws.cell(1, c).value).lower()
+        if not h:
+            continue
+        if "実行時間" in h and "time_range" not in col_map:
+            col_map["time_range"] = c
+        elif "曜日" in h and "weekdays" not in col_map:
+            col_map["weekdays"] = c
+        elif "間隔" in h and "interval" not in col_map:
+            col_map["interval"] = c
+        elif "モード" in h and "mode" not in col_map:
+            col_map["mode"] = c
+        elif ("有効" in h or "状態" in h or h == "status") and "active" not in col_map:
+            col_map["active"] = c
+        elif "メモ" in h and "memo" not in col_map:
+            col_map["memo"] = c
+
+    t_range = _norm(ws.cell(2, col_map.get("time_range", 1)).value)
+    wk = _norm(ws.cell(2, col_map.get("weekdays", 2)).value)
+    iv = _norm(ws.cell(2, col_map.get("interval", 3)).value)
+    if t_range:
+        settings["time_range"] = t_range
+    if wk:
+        settings["weekdays"] = wk
+    if iv:
+        settings["interval"] = iv
+
+    act_col = col_map.get("active")
+    mode_col = col_map.get("mode")
+    memo_col = col_map.get("memo")
+
+    # 古い5列シート（D1=有効/無効, E1=メモ）またはヘッダー一部欠損対策
+    if act_col is None:
+        d2_val = _norm(ws.cell(2, 4).value)
+        d2_low = d2_val.lower()
+        if d2_low in ("有効", "無効", "停止", "on", "off", "1", "0", "true", "false"):
+            act_col = 4
+            if memo_col is None:
+                memo_col = 5
+        else:
+            act_col = 5
+            if mode_col is None:
+                mode_col = 4
+            if memo_col is None:
+                memo_col = 6
+
+    if mode_col is not None:
+        md = _norm(ws.cell(2, mode_col).value)
+        if md:
+            if md.startswith("0") or ("上" in md and "ランダム" not in md):
+                settings["mode"] = "0: 上から順"
+            elif md.startswith("1") or "ランダム" in md:
+                settings["mode"] = "1: ランダム"
+            else:
+                settings["mode"] = md
+
+    raw_act = _norm(ws.cell(2, act_col).value)
+    if raw_act:
+        settings["active"] = _parse_active_flag_str(raw_act, default=settings.get("active", "有効"))
+
+    if memo_col is not None:
+        memo_v = str(ws.cell(2, memo_col).value or "").strip()
+        if memo_v:
+            settings["memo"] = memo_v
+    return True
+
+
 def _is_ai_sheet(ws, sheet_name: str = "") -> bool:
     name = _norm(sheet_name or getattr(ws, "title", ""))
-    a3 = _norm(ws.cell(3, 1).value)
-    if "AIエンジン" in a3:
-        return True
-    if name.lower().startswith("aiポスト") or name.lower() == "ai":
+    name_low = name.lower()
+    if name == AUTO_DELETE_SHEET_NAME:
+        return False
+    max_scan_r = min(max(ws.max_row, 1), 35)
+    for r in range(1, min(max_scan_r, 12) + 1):
+        a_val = _norm(ws.cell(r, 1).value)
+        if "AIエンジン" in a_val or "プロンプト項目" in a_val:
+            return True
+    for r in range(1, max_scan_r + 1):
+        for c in (1, 2):
+            v = _norm(ws.cell(r, c).value).lower()
+            if v.startswith("aiプロンプト"):
+                return True
+    if name_low in ("自動削除設定", "アカウント設定", "ai出力ng語句"):
+        return False
+    if name_low.startswith("aiポスト") or name_low == "ai" or ("ai" in name_low and "自動削除" not in name_low and "ng語句" not in name_low):
         return True
     return False
 
@@ -240,7 +494,7 @@ def _is_theme_settings_row(ws) -> bool:
 
 
 def _find_tweet_header_row(ws) -> int | None:
-    max_scan = min(35, max(ws.max_row, 1))
+    max_scan = min(45, max(ws.max_row, 1))
     header_names = (
         "ツイート文章",
         "ポスト文章",
@@ -263,6 +517,22 @@ def _find_tweet_header_row(ws) -> int | None:
     return None
 
 
+def _find_ai_engine_row(ws) -> int | None:
+    for r in range(1, min(ws.max_row, 12) + 1):
+        if "AIエンジン" in _norm(ws.cell(r, 1).value):
+            return r
+    return None
+
+
+def _has_ai_skip_control_row(ws) -> bool:
+    for ctrl_r in range(3, min(10, ws.max_row + 1)):
+        row_hdrs = [_norm(ws.cell(ctrl_r, c).value) for c in range(1, 7)]
+        joined_hdr = " ".join(row_hdrs)
+        if ("NG語句" in joined_hdr) or ("同一AIリトライ" in joined_hdr) or ("スキップ時待機時間" in joined_hdr) or ("スキップ時DB" in joined_hdr):
+            return True
+    return False
+
+
 def _read_ai_sheet_data(ws, fallback_settings: dict | None = None) -> tuple[dict, list[dict]]:
     fb = fallback_settings or {}
     settings = {
@@ -278,54 +548,59 @@ def _read_ai_sheet_data(ws, fallback_settings: dict | None = None) -> tuple[dict
         "ai_window_link": "1",
         "ai_api_or_url": "",
         "ai_hashtags": "",
+        "ai_same_retry_enabled": "1",
+        "ai_ng_words": "",
+        "ai_same_retry_count": str(DEFAULT_AI_RETRY_COUNT),
+        "ai_skip_wait_range": DEFAULT_AI_SKIP_WAIT_RANGE,
+        "ai_skip_db_enabled": "1",
     }
-    for d in AI_PROMPT_PROFILE_DEFS:
-        settings[d["key"]] = d["default"]
 
-    if _is_theme_settings_row(ws):
-        t_range = _norm(ws.cell(2, 1).value)
-        wk = _norm(ws.cell(2, 2).value)
-        iv = _norm(ws.cell(2, 3).value)
-        c4_hdr = _norm(ws.cell(1, 4).value)
-        if "有効" in c4_hdr:
-            act = _norm(ws.cell(2, 4).value)
-            memo = str(ws.cell(2, 5).value or "").strip()
-        else:
-            md = _norm(ws.cell(2, 4).value)
-            if md:
-                if md.startswith("0") or ("上" in md and "ランダム" not in md):
-                    settings["mode"] = "0: 上から順"
-                elif md.startswith("1") or "ランダム" in md:
-                    settings["mode"] = "1: ランダム"
-                else:
-                    settings["mode"] = md
-            act = _norm(ws.cell(2, 5).value)
-            memo = str(ws.cell(2, 6).value or "").strip()
-        if t_range:
-            settings["time_range"] = t_range
-        if wk:
-            settings["weekdays"] = wk
-        if iv:
-            settings["interval"] = iv
-        if act:
-            settings["active"] = "無効" if act in ("無効", "停止", "OFF", "off", "0", "false", "FALSE") else "有効"
-        if memo:
-            settings["memo"] = memo
+    _parse_banner_settings_dynamic(ws, settings)
 
-    a3 = _norm(ws.cell(3, 1).value)
-    if "AIエンジン" in a3:
-        eng = _norm(ws.cell(4, 1).value).lower()
+    eng_hdr_r = _find_ai_engine_row(ws)
+    if eng_hdr_r is not None and eng_hdr_r + 1 <= ws.max_row:
+        eng_val_r = eng_hdr_r + 1
+        eng = _norm(ws.cell(eng_val_r, 1).value).lower()
         if eng:
             settings["ai_engine"] = eng
-        settings["ai_model"] = str(ws.cell(4, 2).value or "").strip()
-        settings["ai_fallback"] = str(ws.cell(4, 3).value or "").strip()
-        raw_win = _norm(ws.cell(4, 4).value).lower()
+        settings["ai_model"] = str(ws.cell(eng_val_r, 2).value or "").strip()
+        settings["ai_fallback"] = str(ws.cell(eng_val_r, 3).value or "").strip()
+        raw_win = _norm(ws.cell(eng_val_r, 4).value).lower()
         if raw_win in ("0", "off", "false", "無効", "no"):
             settings["ai_window_link"] = "0"
         elif raw_win:
             settings["ai_window_link"] = "1"
-        settings["ai_api_or_url"] = str(ws.cell(4, 5).value or "").strip()
-        settings["ai_hashtags"] = str(ws.cell(4, 6).value or "").strip()
+        settings["ai_api_or_url"] = str(ws.cell(eng_val_r, 5).value or "").strip()
+        settings["ai_hashtags"] = str(ws.cell(eng_val_r, 6).value or "").strip()
+
+    # Rows 3..8: NG語句・同一AIリトライ・スキップ待機時間・スキップDB登録コントロール行を動的検出
+    for ctrl_r in range(3, min(9, ws.max_row + 1)):
+        row_hdrs = [_norm(ws.cell(ctrl_r, c).value) for c in range(1, 7)]
+        joined_hdr = " ".join(row_hdrs)
+        if ("NG語句" in joined_hdr) or ("同一AIリトライ" in joined_hdr) or ("スキップ時待機時間" in joined_hdr) or ("スキップ時DB" in joined_hdr):
+            val_r = ctrl_r + 1
+            if val_r <= ws.max_row:
+                raw_re = _norm(ws.cell(val_r, 1).value).lower()
+                if raw_re in ("0", "off", "false", "無効", "no"):
+                    settings["ai_same_retry_enabled"] = "0"
+                elif raw_re:
+                    settings["ai_same_retry_enabled"] = "1"
+                settings["ai_ng_words"] = str(ws.cell(val_r, 2).value or "").strip()
+                raw_cnt = _norm(ws.cell(val_r, 3).value)
+                if raw_cnt:
+                    try:
+                        settings["ai_same_retry_count"] = str(max(1, min(10, int(float(raw_cnt)))))
+                    except Exception:
+                        settings["ai_same_retry_count"] = str(DEFAULT_AI_RETRY_COUNT)
+                raw_wait = str(ws.cell(val_r, 4).value or "").strip()
+                if raw_wait:
+                    settings["ai_skip_wait_range"] = raw_wait
+                raw_db = _norm(ws.cell(val_r, 5).value).lower()
+                if raw_db in ("0", "off", "false", "無効", "no"):
+                    settings["ai_skip_db_enabled"] = "0"
+                elif raw_db:
+                    settings["ai_skip_db_enabled"] = "1"
+            break
 
     # 14項目および旧14/15項目・初期シートからの互換マッピング（番号衝突なし）
     label_to_key: dict[str, str] = {}
@@ -419,44 +694,55 @@ def _read_ai_sheet_data(ws, fallback_settings: dict | None = None) -> tuple[dict
         "出力ルール": "ai_output_rules",
         "ハッシュタグ": "ai_hashtags",
         "固定ハッシュタグ": "ai_hashtags",
+        "NG語句": "ai_ng_words",
+        "ng語句": "ai_ng_words",
     })
 
-    header_row = _find_tweet_header_row(ws) or (7 + len(AI_PROMPT_PROFILE_DEFS) + 1)
-    profile_scan_end = min(ws.max_row, max(header_row - 1, 6), 30)
-    legacy_extras: dict[str, str] = {}
-    for r in range(6, profile_scan_end + 1):
-        raw_lbl = _norm(ws.cell(r, 1).value).lstrip("#").strip()
+    header_row = _find_tweet_header_row(ws) or (9 + len(AI_PROMPT_PROFILE_DEFS) + 1)
+    profile_scan_start = 6
+    for pr_hdr in range(4, min(header_row, 15)):
+        if "プロンプト項目" in _norm(ws.cell(pr_hdr, 1).value):
+            profile_scan_start = pr_hdr + 1
+            break
+    profile_scan_end = min(ws.max_row, max(header_row - 1, profile_scan_start), 45)
+
+    captured_rows: list[dict] = []
+    seen_profile_labels = False
+    for r in range(profile_scan_start, profile_scan_end + 1):
+        raw_col_a = str(ws.cell(r, 1).value or "").strip()
+        raw_lbl = _norm(raw_col_a).lstrip("#").strip()
         if not raw_lbl:
+            continue
+        if ("プロンプト項目" in raw_lbl) or ("同一AIリトライ" in raw_lbl) or ("利用可能" in raw_lbl) or raw_lbl.startswith("【①") or raw_lbl.startswith("【ログイン"):
             continue
         lbl_sp = re.sub(r"\s+", " ", raw_lbl)
         target_key = label_to_key.get(raw_lbl) or label_to_key.get(lbl_sp)
         if not target_key:
             stripped = re.sub(r"^\d+[\.．\s]*", "", lbl_sp).strip()
             target_key = label_to_key.get(stripped)
-        if target_key:
-            val = ws.cell(r, 2).value
-            val_s = "" if val is None else str(val)
-            if target_key.startswith("_legacy_"):
-                legacy_extras[target_key] = val_s
-            else:
-                settings[target_key] = val_s
 
-    def _append_unique(dest_key: str, extra_val: str, prefix_tag: str = ""):
-        ev = str(extra_val or "").strip()
-        if not ev:
-            return
-        cur = str(settings.get(dest_key) or "").strip()
-        if ev in cur:
-            return
-        block = f"{prefix_tag}\n{ev}".strip() if prefix_tag else ev
-        settings[dest_key] = f"{cur}\n\n{block}".strip() if cur else block
+        val = ws.cell(r, 2).value
+        val_s = "" if val is None else str(val)
+        desc_s = str(ws.cell(r, 4).value or "").strip()
+        if target_key or (val_s and not raw_lbl.startswith("※")):
+            seen_profile_labels = True
+            captured_rows.append({"label": raw_col_a, "value": val_s, "desc": desc_s})
 
-    _append_unique("ai_knowledge", legacy_extras.get("_legacy_ai_usp", ""), "[強み・USP]")
-    _append_unique("ai_post_conditions", legacy_extras.get("_legacy_ai_post_angle", ""))
-    _append_unique("ai_ng_rules", legacy_extras.get("_legacy_ai_accuracy", ""))
-    ex_legacy = str(legacy_extras.get("_legacy_ai_examples", "") or "").strip()
-    if ex_legacy and _norm(ex_legacy) != _norm(LEGACY_DEFAULT_EXAMPLES):
-        _append_unique("ai_tone_rules", ex_legacy, "[お手本サンプル]")
+        if target_key and not target_key.startswith("_legacy_"):
+            settings[target_key] = val_s
+
+    # 既存シートで1つもプロンプト行が存在しない新規シートのみデフォルト値を補完し、
+    # 既存シートの空欄セルやカスタム項目は絶対に上書き・変更しない
+    std_labels = {_norm(d["label"]) for d in AI_PROMPT_PROFILE_DEFS}
+    captured_norm_labels = [_norm(item["label"]).lstrip("#").strip() for item in captured_rows]
+    if not seen_profile_labels:
+        for d in AI_PROMPT_PROFILE_DEFS:
+            settings.setdefault(d["key"], d["default"])
+    else:
+        for d in AI_PROMPT_PROFILE_DEFS:
+            settings.setdefault(d["key"], "")
+        if captured_norm_labels and (len(captured_rows) != len(AI_PROMPT_PROFILE_DEFS) or any(lbl not in std_labels for lbl in captured_norm_labels)):
+            settings["_custom_profile_rows"] = captured_rows
 
     prompts: list[dict] = []
     for r in range(header_row + 1, ws.max_row + 1):
@@ -480,39 +766,13 @@ def _read_ai_sheet_data(ws, fallback_settings: dict | None = None) -> tuple[dict
 
 def _read_existing_sheet_data(ws, fallback_settings: dict) -> tuple[dict, list[dict]]:
     settings = dict(fallback_settings)
-
-    has_theme_banner = _is_theme_settings_row(ws)
-    if has_theme_banner:
-        t_range = _norm(ws.cell(2, 1).value)
-        wk = _norm(ws.cell(2, 2).value)
-        iv = _norm(ws.cell(2, 3).value)
-        md = _norm(ws.cell(2, 4).value)
-        act = _norm(ws.cell(2, 5).value)
-        memo = str(ws.cell(2, 6).value or "").strip()
-
-        if t_range:
-            settings["time_range"] = t_range
-        if wk:
-            settings["weekdays"] = wk
-        if iv:
-            settings["interval"] = iv
-        if md:
-            if md.startswith("0") or ("上" in md and "ランダム" not in md):
-                settings["mode"] = "0: 上から順"
-            elif md.startswith("1") or "ランダム" in md:
-                settings["mode"] = "1: ランダム"
-            else:
-                settings["mode"] = md
-        if act:
-            settings["active"] = "無効" if act in ("無効", "停止", "OFF", "off", "0", "false", "FALSE") else "有効"
-        if memo:
-            settings["memo"] = memo
+    _parse_banner_settings_dynamic(ws, settings)
 
     header_row = _find_tweet_header_row(ws)
     tweets: list[dict] = []
 
     if header_row is not None:
-        col_map = {"no": None, "text": None, "post_time": None, "image": None, "status": None, "posted_at": None}
+        col_map = {"no": None, "text": None, "post_time": None, "image": None, "status": None, "posted_at": None, "delete_time": None}
         for c in range(1, ws.max_column + 1):
             h = _norm(ws.cell(header_row, c).value).lower()
             if h in ("no", "no.", "id", "番号"):
@@ -527,6 +787,8 @@ def _read_existing_sheet_data(ws, fallback_settings: dict) -> tuple[dict, list[d
                 col_map["status"] = c
             elif h in ("投稿日時", "posted_at"):
                 col_map["posted_at"] = c
+            elif "削除時間" in h or h in ("delete_time", "auto_delete"):
+                col_map["delete_time"] = c
 
         if col_map["text"] is None:
             col_map["text"] = 2
@@ -542,6 +804,8 @@ def _read_existing_sheet_data(ws, fallback_settings: dict) -> tuple[dict, list[d
             st_str = str(raw_st).strip() if raw_st is not None else ""
             raw_dt = ws.cell(r, col_map["posted_at"]).value if col_map["posted_at"] else ""
             dt_str = str(raw_dt).strip() if raw_dt is not None else ""
+            raw_del = ws.cell(r, col_map["delete_time"]).value if col_map["delete_time"] else ""
+            del_str = str(raw_del).strip() if raw_del is not None else ""
             raw_no = ws.cell(r, col_map["no"]).value if col_map["no"] else None
 
             if not text_str and not img_str and not pt_str:
@@ -554,6 +818,7 @@ def _read_existing_sheet_data(ws, fallback_settings: dict) -> tuple[dict, list[d
                 "image": img_str,
                 "status": st_str,
                 "posted_at": dt_str,
+                "delete_time": del_str,
             })
 
     return settings, tweets
@@ -569,7 +834,7 @@ def _apply_theme_sheet_design(ws, settings: dict, tweets: list[dict]):
     # 全セルいったんクリア（既存最大行まで）
     clear_until = max(ws.max_row, TEMPLATE_MAX_ROW)
     for r in range(1, clear_until + 1):
-        for c in range(1, 8):
+        for c in range(1, 9):
             cell = ws.cell(r, c)
             cell.value = None
             cell.fill = PatternFill(fill_type=None)
@@ -681,7 +946,7 @@ def _apply_theme_sheet_design(ws, settings: dict, tweets: list[dict]):
     for c_idx, h_text in enumerate(TWEET_HEADERS, 1):
         cell = ws.cell(4, c_idx, h_text)
         cell.font = font_hdr
-        cell.fill = fill_time_hdr if c_idx == 3 else fill_table_hdr
+        cell.fill = fill_time_hdr if c_idx in (3, 7) else fill_table_hdr
         cell.alignment = Alignment(horizontal="center", vertical="center")
         cell.border = table_header_border
     ws.row_dimensions[4].height = 26
@@ -701,6 +966,7 @@ def _apply_theme_sheet_design(ws, settings: dict, tweets: list[dict]):
         img_val = t_item["image"] if (t_item and t_item["image"]) else None
         st_val = t_item["status"] if (t_item and t_item["status"]) else ("pending" if t_item else None)
         dt_val = t_item["posted_at"] if (t_item and t_item["posted_at"]) else None
+        del_val = t_item.get("delete_time") if (t_item and t_item.get("delete_time")) else None
 
         # A: No
         c_no = ws.cell(r, 1, no_val)
@@ -758,6 +1024,13 @@ def _apply_theme_sheet_design(ws, settings: dict, tweets: list[dict]):
         c_dt.alignment = Alignment(horizontal="center", vertical="center")
         c_dt.border = grid_border
 
+        # G: 削除時間 (空欄時はシート「自動削除設定」に従う / 指定時は例: 30分, 10秒, 1時間)
+        c_del = ws.cell(r, 7, del_val)
+        c_del.font = font_time
+        c_del.fill = fill_time_set if del_val else time_empty_fill
+        c_del.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c_del.border = grid_border
+
         if t_item and text_val and ("\n" in text_val or len(text_val) > 48):
             lines = max(text_val.count("\n") + 1, (len(text_val) // 36) + 1)
             ws.row_dimensions[r].height = min(140, max(24, lines * 16 + 6))
@@ -770,7 +1043,8 @@ def _apply_theme_sheet_design(ws, settings: dict, tweets: list[dict]):
     ws.column_dimensions["C"].width = 18
     ws.column_dimensions["D"].width = 26
     ws.column_dimensions["E"].width = 14
-    ws.column_dimensions["F"].width = 38
+    ws.column_dimensions["F"].width = 34
+    ws.column_dimensions["G"].width = 16
 
     # ヘッダー固定＆グリッド線表示
     ws.freeze_panes = "A5"
@@ -836,7 +1110,7 @@ def _apply_theme_sheet_design(ws, settings: dict, tweets: list[dict]):
         FormulaRule(formula=['AND(LEN(TRIM(C5))=0,MOD(ROW(),2)=1)'], fill=fill_time_empty_odd),
     )
 
-    # 4. 本体・画像・日時列 (A, B, D, F) のゼブラ保護
+    # 4. 本体・画像・日時・削除時間列 (A, B, D, F, G) のゼブラ保護
     for col_rng, top_cell in [(f"A5:B{last_r}", "A5"), (f"D5:D{last_r}", "D5"), (f"F5:F{last_r}", "F5")]:
         ws.conditional_formatting.add(
             col_rng,
@@ -846,6 +1120,10 @@ def _apply_theme_sheet_design(ws, settings: dict, tweets: list[dict]):
             col_rng,
             FormulaRule(formula=["MOD(ROW(),2)=1"], fill=fill_row_odd),
         )
+    del_rng = f"G5:G{last_r}"
+    ws.conditional_formatting.add(del_rng, FormulaRule(formula=['LEN(TRIM(G5))>0'], fill=fill_time_set, font=font_time))
+    ws.conditional_formatting.add(del_rng, FormulaRule(formula=['AND(LEN(TRIM(G5))=0,MOD(ROW(),2)=0)'], fill=fill_time_empty_even))
+    ws.conditional_formatting.add(del_rng, FormulaRule(formula=['AND(LEN(TRIM(G5))=0,MOD(ROW(),2)=1)'], fill=fill_time_empty_odd))
 
 
 def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
@@ -980,7 +1258,7 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         ws.data_validations.dataValidation.clear()
         dv_eng = DataValidation(
             type="list",
-            formula1='"duckai,talkai,deepai,venice,groq,gemini,chatgpt,grok,claude,copilot,perplexity,deepseek,qwen,mistral,openrouter,ollama,lmstudio,chrome_builtin"',
+            formula1='"duckai,gemini,venice,plai,deepai,copilot,pollinations,groq,chatgpt,grok,claude,perplexity,deepseek,qwen,mistral,openrouter,ollama,lmstudio,chrome_builtin"',
             allow_blank=True,
         )
         dv_eng.errorStyle = "information"
@@ -1002,7 +1280,7 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
     except Exception:
         pass
 
-    # Row 5: 利用可能AIエンジン18種＆カンマ複数指定ガイド
+    # Row 5: 利用可能AIエンジン19種(①➔②)＆カンマ複数指定ガイド
     guide_fill = PatternFill(start_color="EDE9FE", end_color="EDE9FE", fill_type="solid")
     guide_border = Border(
         left=border_thin_purple, right=border_thin_purple,
@@ -1017,7 +1295,7 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
     g_cell.font = Font(name="Yu Gothic UI", size=9, bold=True, color="312E81")
     g_cell.fill = guide_fill
     g_cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-    ws.row_dimensions[5].height = 42
+    ws.row_dimensions[5].height = 54
 
     # Row 6: AIプロンプト構成テーブルヘッダー（AIに「# 項目名」形式で順に送信）
     fill_profile_hdr = PatternFill(start_color="4338CA", end_color="4338CA", fill_type="solid")
@@ -1034,14 +1312,39 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
     ws.cell(6, 4, "各項目の説明")
     ws.row_dimensions[6].height = 24
 
-    # Rows 7〜20: 14段構成テーブル（導入文 〜 出力ルール、AIへ渡す順番通り）
+    # Rows 7〜: カスタム／旧15項目がある場合は項目名・内容・説明をそのまま保持し、通常時は14段構成テーブルを出力
     fill_white = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
     font_label_dark = Font(name="Yu Gothic UI", size=10, bold=True, color="0F172A")
     font_desc_gray = Font(name="Yu Gothic UI", size=9, bold=False, color="475569")
-    for idx, pdef in enumerate(AI_PROMPT_PROFILE_DEFS):
+
+    custom_rows = settings.get("_custom_profile_rows")
+    if isinstance(custom_rows, list) and custom_rows:
+        palette = [d["color"] for d in AI_PROMPT_PROFILE_DEFS]
+        rows_to_write = [
+            {
+                "label": str(item.get("label") or "").strip(),
+                "value": str(item.get("value") or ""),
+                "desc": str(item.get("desc") or "").strip(),
+                "color": palette[i % len(palette)],
+            }
+            for i, item in enumerate(custom_rows)
+            if str(item.get("label") or "").strip()
+        ]
+    else:
+        rows_to_write = [
+            {
+                "label": pdef["label"],
+                "value": str(settings.get(pdef["key"]) if pdef["key"] in settings else pdef["default"]),
+                "desc": pdef["desc"],
+                "color": pdef["color"],
+            }
+            for pdef in AI_PROMPT_PROFILE_DEFS
+        ]
+
+    for idx, r_info in enumerate(rows_to_write):
         pr = 7 + idx
-        val_str = str(settings.get(pdef["key"]) if pdef["key"] in settings else pdef["default"])
-        fill_lbl = PatternFill(start_color=pdef["color"], end_color=pdef["color"], fill_type="solid")
+        val_str = r_info["value"]
+        fill_lbl = PatternFill(start_color=r_info["color"], end_color=r_info["color"], fill_type="solid")
         for col in range(1, 7):
             c_obj = ws.cell(pr, col)
             c_obj.border = grid_border
@@ -1049,7 +1352,7 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         ws.merge_cells(f"B{pr}:C{pr}")
         ws.merge_cells(f"D{pr}:F{pr}")
 
-        c_lbl = ws.cell(pr, 1, pdef["label"])
+        c_lbl = ws.cell(pr, 1, r_info["label"])
         c_lbl.font = font_label_dark
         c_lbl.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
@@ -1057,26 +1360,26 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         c_val.font = font_body
         c_val.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
-        c_dsc = ws.cell(pr, 4, pdef["desc"])
+        c_dsc = ws.cell(pr, 4, r_info["desc"])
         c_dsc.font = font_desc_gray
         c_dsc.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
         est_lines = max(
             val_str.count("\n") + 1,
             (len(val_str) // 44) + 1,
-            (len(pdef["desc"]) // 42) + 1,
+            (len(r_info["desc"]) // 42) + 1,
             2,
         )
         ws.row_dimensions[pr].height = min(115, max(38, est_lines * 16 + 10))
 
-    spacer_row = 7 + len(AI_PROMPT_PROFILE_DEFS)
+    spacer_row = 7 + len(rows_to_write)
     tbl_hdr_row = spacer_row + 1
     data_start_row = tbl_hdr_row + 1
 
-    # Row 21: スペーサー
+    # スペーサー
     ws.row_dimensions[spacer_row].height = 10
 
-    # Row 22: 個別テーマ・スケジュール一覧ヘッダー
+    # 個別テーマ・スケジュール一覧ヘッダー
     hdr_border_tbl = Border(
         left=Side(border_style="thin", color="475569"),
         right=Side(border_style="thin", color="475569"),
@@ -1091,7 +1394,7 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
         cell.border = hdr_border_tbl
     ws.row_dimensions[tbl_hdr_row].height = 26
 
-    # Row 23〜215: プロンプト行＆事前書式
+    # プロンプト行＆事前書式
     total_rows = max(TEMPLATE_MAX_ROW + 15, len(prompts) + 45)
     for idx in range(total_rows - tbl_hdr_row):
         r = data_start_row + idx
@@ -1182,35 +1485,660 @@ def _apply_ai_sheet_design(ws, settings: dict, prompts: list[dict]):
     ws.conditional_formatting.add(pt_rng, FormulaRule(formula=[f'AND(LEN(TRIM(C{data_start_row}))=0,MOD(ROW(),2)=1)'], fill=fill_time_empty_odd))
 
 
+def _parse_auto_delete_enabled(raw) -> int:
+    s = _norm(raw).lower()
+    if s in ("1", "on", "true", "有効", "はい", "yes"):
+        return 1
+    return 0
+
+
+def _parse_auto_delete_int(raw, default: int, min_val: int = 0) -> int:
+    s = _norm(raw)
+    if not s:
+        return default
+    try:
+        return max(min_val, int(float(s)))
+    except Exception:
+        return default
+
+
+def _normalize_auto_delete_unit(raw, default: str = "分") -> str:
+    s = _norm(raw).lower()
+    if s in ("秒", "sec", "secs", "second", "seconds", "s"):
+        return "秒"
+    if s in ("時間", "時", "hour", "hours", "hr", "hrs", "h"):
+        return "時間"
+    if s in ("分", "min", "mins", "minute", "minutes", "m"):
+        return "分"
+    return default
+
+
+def _read_auto_delete_settings(ws) -> list[dict]:
+    rows = [dict(item) for item in DEFAULT_AUTO_DELETE_ROWS]
+    if ws is None:
+        return rows
+    by_kind = {item["kind"]: item for item in rows}
+    for r in range(2, min(ws.max_row, 20) + 1):
+        act = _norm(ws.cell(r, 1).value)
+        if not act:
+            continue
+        act_low = act.lower()
+        kind = None
+        if "固定" in act or act_low.startswith("fixed"):
+            kind = "fixed"
+        elif "ai" in act_low:
+            kind = "ai"
+        if not kind or kind not in by_kind:
+            continue
+        target = by_kind[kind]
+        desc_v = str(ws.cell(r, 2).value or "").strip()
+        if desc_v:
+            target["description"] = desc_v
+        target["enabled"] = _parse_auto_delete_enabled(ws.cell(r, 3).value)
+        target["min_time"] = _parse_auto_delete_int(ws.cell(r, 4).value, target["min_time"], min_val=0)
+        target["max_time"] = _parse_auto_delete_int(ws.cell(r, 5).value, target["max_time"], min_val=0)
+        if target["max_time"] < target["min_time"]:
+            target["max_time"] = target["min_time"]
+        target["max_count"] = _parse_auto_delete_int(ws.cell(r, 6).value, target["max_count"], min_val=0)
+        target["unit"] = _normalize_auto_delete_unit(ws.cell(r, 7).value, target["unit"])
+    return rows
+
+
+def _apply_auto_delete_sheet_design(ws, rows_data: list[dict] | None = None):
+    """画像準拠の「自動削除設定」シートデザインを適用する"""
+    ws.conditional_formatting._cf_rules.clear()
+    for rng in list(ws.merged_cells.ranges):
+        ws.unmerge_cells(str(rng))
+
+    rows = rows_data if (isinstance(rows_data, list) and rows_data) else [dict(item) for item in DEFAULT_AUTO_DELETE_ROWS]
+
+    thin_slate = Side(border_style="thin", color="CBD5E1")
+    med_navy = Side(border_style="medium", color="1E293B")
+    hdr_border = Border(left=thin_slate, right=thin_slate, top=med_navy, bottom=med_navy)
+    grid_border = Border(left=thin_slate, right=thin_slate, top=thin_slate, bottom=thin_slate)
+
+    hdr_fills = {
+        1: PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid"),
+        2: PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid"),
+        3: PatternFill(start_color="9F1239", end_color="9F1239", fill_type="solid"),
+        4: PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid"),
+        5: PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid"),
+        6: PatternFill(start_color="0369A1", end_color="0369A1", fill_type="solid"),
+        7: PatternFill(start_color="B45309", end_color="B45309", fill_type="solid"),
+    }
+    cell_fills = {
+        1: PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid"),
+        2: PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid"),
+        3: PatternFill(start_color="FCE7F3", end_color="FCE7F3", fill_type="solid"),
+        4: PatternFill(start_color="ECFDF5", end_color="ECFDF5", fill_type="solid"),
+        5: PatternFill(start_color="ECFDF5", end_color="ECFDF5", fill_type="solid"),
+        6: PatternFill(start_color="F0F9FF", end_color="F0F9FF", fill_type="solid"),
+        7: PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid"),
+    }
+    font_hdr = Font(name="Yu Gothic UI", size=10, bold=True, color="FFFFFF")
+    font_action = Font(name="Yu Gothic UI", size=10, bold=True, color="0F172A")
+    font_desc = Font(name="Yu Gothic UI", size=9, bold=False, color="334155")
+    font_onoff = Font(name="Yu Gothic UI", size=10, bold=True, color="9F1239")
+    font_time = Font(name="Yu Gothic UI", size=10, bold=True, color="0F766E")
+    font_cnt = Font(name="Yu Gothic UI", size=10, bold=True, color="0369A1")
+    font_unit = Font(name="Yu Gothic UI", size=10, bold=True, color="B45309")
+
+    for c_idx, h_text in enumerate(AUTO_DELETE_HEADERS, 1):
+        cell = ws.cell(1, c_idx, h_text)
+        cell.font = font_hdr
+        cell.fill = hdr_fills[c_idx]
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = hdr_border
+    ws.row_dimensions[1].height = 32
+
+    for idx, item in enumerate(rows):
+        r = 2 + idx
+        vals = [
+            item.get("action", ""),
+            item.get("description", ""),
+            _parse_auto_delete_enabled(item.get("enabled", 0)),
+            _parse_auto_delete_int(item.get("min_time", 30), 30, 0),
+            _parse_auto_delete_int(item.get("max_time", 60), 60, 0),
+            _parse_auto_delete_int(item.get("max_count", 0), 0, 0),
+            _normalize_auto_delete_unit(item.get("unit", "分"), "分"),
+        ]
+        fonts = {1: font_action, 2: font_desc, 3: font_onoff, 4: font_time, 5: font_time, 6: font_cnt, 7: font_unit}
+        for c_idx, val in enumerate(vals, 1):
+            cell = ws.cell(r, c_idx, val)
+            cell.fill = cell_fills[c_idx]
+            cell.font = fonts[c_idx]
+            cell.border = grid_border
+            cell.alignment = Alignment(
+                horizontal="left" if c_idx == 2 else "center",
+                vertical="center",
+                wrap_text=True,
+            )
+        ws.row_dimensions[r].height = 38
+
+    try:
+        ws.data_validations.dataValidation.clear()
+        dv_onoff = DataValidation(type="list", formula1='"1,0"', allow_blank=True)
+        dv_onoff.errorStyle = "information"
+        dv_onoff.showErrorMessage = False
+        ws.add_data_validation(dv_onoff)
+        dv_onoff.add("C2:C10")
+
+        dv_unit = DataValidation(type="list", formula1='"分,秒,時間"', allow_blank=True)
+        dv_unit.errorStyle = "information"
+        dv_unit.showErrorMessage = False
+        ws.add_data_validation(dv_unit)
+        dv_unit.add("G2:G10")
+    except Exception:
+        pass
+
+    ws.column_dimensions["A"].width = 24
+    ws.column_dimensions["B"].width = 52
+    ws.column_dimensions["C"].width = 20
+    ws.column_dimensions["D"].width = 18
+    ws.column_dimensions["E"].width = 18
+    ws.column_dimensions["F"].width = 22
+    ws.column_dimensions["G"].width = 20
+    ws.freeze_panes = "A2"
+    ws.views.sheetView[0].showGridLines = True
+
+
+def load_auto_delete_settings(file_path: str) -> list[dict]:
+    if not file_path or not os.path.exists(file_path):
+        return [dict(item) for item in DEFAULT_AUTO_DELETE_ROWS]
+    try:
+        wb = openpyxl.load_workbook(file_path, data_only=True)
+        if AUTO_DELETE_SHEET_NAME in wb.sheetnames:
+            return _read_auto_delete_settings(wb[AUTO_DELETE_SHEET_NAME])
+    except Exception:
+        pass
+    return [dict(item) for item in DEFAULT_AUTO_DELETE_ROWS]
+
+
+def save_auto_delete_settings(file_path: str, rows_data: list[dict]) -> bool:
+    if not file_path or not os.path.exists(file_path):
+        return False
+    wb = openpyxl.load_workbook(file_path)
+    ws = wb[AUTO_DELETE_SHEET_NAME] if AUTO_DELETE_SHEET_NAME in wb.sheetnames else wb.create_sheet(title=AUTO_DELETE_SHEET_NAME)
+    _apply_auto_delete_sheet_design(ws, rows_data)
+    wb.save(file_path)
+    return True
+
+
+def _parse_onoff_flag_int(raw, default: int = 1) -> int:
+    s = _norm(raw).lower()
+    if not s:
+        return default
+    if any(tok in s for tok in ("0=off", "off", "false", "無効", "いいえ", "no")) or s == "0":
+        return 0
+    if any(tok in s for tok in ("1=on", "on", "true", "有効", "はい", "yes")) or s == "1":
+        return 1
+    return default
+
+
+def _format_onoff_label(val) -> str:
+    return "1=ON" if _parse_onoff_flag_int(val, 1) == 1 else "0=OFF"
+
+
+def _parse_float_num(raw, default: float = 0.0, min_val: float = 0.0) -> float:
+    s = _norm(raw)
+    if not s:
+        return default
+    m = re.search(r"\d+(?:\.\d+)?", s)
+    if not m:
+        return default
+    try:
+        v = float(m.group(0))
+        return max(min_val, v)
+    except Exception:
+        return default
+
+
+def _format_num_cell(v: float):
+    f = float(v)
+    return int(f) if f.is_integer() else round(f, 2)
+
+
+def _read_account_settings_sheet(ws) -> dict:
+    data = dict(DEFAULT_ACCOUNT_SETTINGS)
+    if ws is None:
+        return data
+    for r in range(1, min(ws.max_row, 50) + 1):
+        label = _norm(ws.cell(r, 1).value)
+        if not label:
+            continue
+        val_raw = ws.cell(r, 2).value
+        if "画面表示" in label:
+            data["show_browser"] = _parse_onoff_flag_int(val_raw, 1)
+        elif "同時稼働ガード" in label:
+            data["concurrent_guard"] = _parse_onoff_flag_int(val_raw, 1)
+        elif "ステルス" in label or "環境整合" in label:
+            data["stealth_env"] = _parse_onoff_flag_int(val_raw, 1)
+        elif "起動時ウォームアップ" in label:
+            data["startup_warmup"] = _parse_onoff_flag_int(val_raw, 1)
+        elif "待機中ウォームアップ" in label:
+            data["idle_warmup"] = _parse_onoff_flag_int(val_raw, 1)
+        elif "同一AI再試行回数" in label or "再試行回数" in label:
+            data["ai_same_retry_count"] = _parse_auto_delete_int(val_raw, 3, 1)
+        elif "同一AI再試行" in label:
+            data["ai_same_retry_enabled"] = _parse_onoff_flag_int(val_raw, 1)
+        elif "スキップ時待機時間最小" in label or "待機時間最小" in label:
+            data["ai_skip_wait_min"] = _parse_float_num(val_raw, 0.0, 0.0)
+        elif "スキップ時待機時間最大" in label or "待機時間最大" in label:
+            data["ai_skip_wait_max"] = _parse_float_num(val_raw, 0.0, 0.0)
+        elif "スキップ時DB登録" in label or "DB登録" in label:
+            data["ai_skip_db_enabled"] = _parse_onoff_flag_int(val_raw, 0)
+        elif "NG語句チェック" in label or "ng語句チェック" in label.lower():
+            data["ai_ng_check_enabled"] = _parse_onoff_flag_int(val_raw, 1)
+    if data["ai_skip_wait_max"] < data["ai_skip_wait_min"]:
+        data["ai_skip_wait_max"] = data["ai_skip_wait_min"]
+    return data
+
+
+def _apply_account_settings_sheet_design(ws, data: dict | None = None):
+    """画像1準拠の「アカウント設定」シート（検知・ログアウト対策設定 ＋ AI生成・スキップ時動作設定）を描画"""
+    cfg = dict(DEFAULT_ACCOUNT_SETTINGS)
+    if isinstance(data, dict):
+        cfg.update(data)
+
+    ws.conditional_formatting._cf_rules.clear()
+    for rng in list(ws.merged_cells.ranges):
+        ws.unmerge_cells(str(rng))
+
+    thin_slate = Side(border_style="thin", color="CBD5E1")
+    med_navy = Side(border_style="medium", color="1E293B")
+    med_brown = Side(border_style="medium", color="7C2D12")
+    grid_border = Border(left=thin_slate, right=thin_slate, top=thin_slate, bottom=thin_slate)
+    navy_hdr_border = Border(left=thin_slate, right=thin_slate, top=med_navy, bottom=med_navy)
+    brown_hdr_border = Border(left=thin_slate, right=thin_slate, top=med_brown, bottom=med_brown)
+
+    font_sec = Font(name="Yu Gothic UI", size=10, bold=True, color="FFFFFF")
+    font_hdr = Font(name="Yu Gothic UI", size=10, bold=True, color="FFFFFF")
+    font_lbl = Font(name="Yu Gothic UI", size=9, bold=True, color="0F172A")
+    font_val = Font(name="Yu Gothic UI", size=10, bold=True, color="0F172A")
+    font_desc = Font(name="Yu Gothic UI", size=9, bold=False, color="334155")
+
+    # === Section 1: 【検知・ログアウト対策設定（ブラウザ環境＆ウォームアップ）】 ===
+    fill_navy = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    fill_indigo = PatternFill(start_color="3730A3", end_color="3730A3", fill_type="solid")
+    fill_slate_hdr = PatternFill(start_color="334155", end_color="334155", fill_type="solid")
+    fill_det_lbl = PatternFill(start_color="EDE9FE", end_color="EDE9FE", fill_type="solid")
+    fill_det_val_lav = PatternFill(start_color="E0E7FF", end_color="E0E7FF", fill_type="solid")
+    fill_det_val_warm = PatternFill(start_color="FEF9C3", end_color="FEF9C3", fill_type="solid")
+    fill_white = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+
+    ws.merge_cells("A1:C1")
+    for c in range(1, 4):
+        cell = ws.cell(1, c)
+        cell.fill = fill_navy
+        cell.border = navy_hdr_border
+    c_s1 = ws.cell(1, 1, "【検知・ログアウト対策設定（ブラウザ環境＆ウォームアップ）】")
+    c_s1.font = font_sec
+    c_s1.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[1].height = 26
+
+    sec1_headers = [
+        ("検知対策項目", fill_navy, "left"),
+        ("設定値 (1=ON/0=OFF)", fill_indigo, "right"),
+        ("機能の説明・動作仕様", fill_slate_hdr, "left"),
+    ]
+    for col_i, (h_txt, h_fill, h_align) in enumerate(sec1_headers, 1):
+        c = ws.cell(2, col_i, h_txt)
+        c.font = font_hdr
+        c.fill = h_fill
+        c.alignment = Alignment(horizontal=h_align, vertical="center")
+        c.border = navy_hdr_border
+    ws.row_dimensions[2].height = 24
+
+    for idx, (key, label, desc) in enumerate(DETECTION_COUNTERMEASURE_DEFS):
+        r = 3 + idx
+        c_a = ws.cell(r, 1, label)
+        c_a.font = font_lbl
+        c_a.fill = fill_det_lbl
+        c_a.alignment = Alignment(horizontal="left", vertical="center")
+        c_a.border = grid_border
+
+        c_b = ws.cell(r, 2, _format_onoff_label(cfg.get(key, 1)))
+        c_b.font = font_val
+        c_b.fill = fill_det_val_warm if idx >= 3 else fill_det_val_lav
+        c_b.alignment = Alignment(horizontal="right", vertical="center")
+        c_b.border = grid_border
+
+        c_c = ws.cell(r, 3, desc)
+        c_c.font = font_desc
+        c_c.fill = fill_white
+        c_c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        c_c.border = grid_border
+        ws.row_dimensions[r].height = 42 if idx >= 3 else 36
+
+    ws.row_dimensions[8].height = 12
+
+    # === Section 2: 【AI生成・スキップ時動作設定（再試行回数・スキップ時待機時間・DB登録）】 ===
+    fill_brown = PatternFill(start_color="7C2D12", end_color="7C2D12", fill_type="solid")
+    fill_amber_hdr = PatternFill(start_color="B45309", end_color="B45309", fill_type="solid")
+    fill_amber_lbl = PatternFill(start_color="FDE68A", end_color="FDE68A", fill_type="solid")
+    fill_amber_val = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    fill_rose_val = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+
+    ws.merge_cells("A9:C9")
+    for c in range(1, 4):
+        cell = ws.cell(9, c)
+        cell.fill = fill_brown
+        cell.border = brown_hdr_border
+    c_s2 = ws.cell(9, 1, "【AI生成・スキップ時動作設定（再試行回数・スキップ時待機時間・DB登録）】")
+    c_s2.font = font_sec
+    c_s2.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[9].height = 26
+
+    sec2_headers = [
+        ("スキップ・再試行項目", fill_brown, "left"),
+        ("設定値", fill_amber_hdr, "right"),
+        ("機能の説明・動作仕様", fill_slate_hdr, "left"),
+    ]
+    for col_i, (h_txt, h_fill, h_align) in enumerate(sec2_headers, 1):
+        c = ws.cell(10, col_i, h_txt)
+        c.font = font_hdr
+        c.fill = h_fill
+        c.alignment = Alignment(horizontal=h_align, vertical="center")
+        c.border = brown_hdr_border
+    ws.row_dimensions[10].height = 24
+
+    for idx, (key, label, vtype, desc) in enumerate(AI_SKIP_SETTING_DEFS):
+        r = 11 + idx
+        c_a = ws.cell(r, 1, label)
+        c_a.font = font_lbl
+        c_a.fill = fill_amber_lbl
+        c_a.alignment = Alignment(horizontal="left", vertical="center")
+        c_a.border = grid_border
+
+        if vtype == "onoff":
+            val_out = _format_onoff_label(cfg.get(key, DEFAULT_ACCOUNT_SETTINGS[key]))
+        elif vtype == "int":
+            val_out = max(1, min(20, _parse_auto_delete_int(cfg.get(key, 3), 3, 1)))
+        else:
+            val_out = _format_num_cell(_parse_float_num(cfg.get(key, 0.0), 0.0, 0.0))
+
+        c_b = ws.cell(r, 2, val_out)
+        c_b.font = font_val
+        c_b.fill = fill_rose_val if key == "ai_ng_check_enabled" else fill_amber_val
+        c_b.alignment = Alignment(horizontal="right", vertical="center")
+        c_b.border = grid_border
+
+        c_c = ws.cell(r, 3, desc)
+        c_c.font = font_desc
+        c_c.fill = fill_white
+        c_c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        c_c.border = grid_border
+        ws.row_dimensions[r].height = 38
+
+    try:
+        ws.data_validations.dataValidation.clear()
+        dv_onoff = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=True)
+        dv_onoff.errorStyle = "information"
+        dv_onoff.showErrorMessage = False
+        ws.add_data_validation(dv_onoff)
+        for coord in ("B3", "B4", "B5", "B6", "B7", "B11", "B15", "B16"):
+            dv_onoff.add(coord)
+    except Exception:
+        pass
+
+    ws.column_dimensions["A"].width = 36
+    ws.column_dimensions["B"].width = 24
+    ws.column_dimensions["C"].width = 96
+    ws.freeze_panes = "A3"
+    ws.views.sheetView[0].showGridLines = True
+
+
+def load_account_settings(file_path: str) -> dict:
+    if not file_path or not os.path.exists(file_path):
+        return dict(DEFAULT_ACCOUNT_SETTINGS)
+    try:
+        wb = openpyxl.load_workbook(file_path, data_only=True)
+        if ACCOUNT_SETTINGS_SHEET_NAME in wb.sheetnames:
+            return _read_account_settings_sheet(wb[ACCOUNT_SETTINGS_SHEET_NAME])
+    except Exception:
+        pass
+    return dict(DEFAULT_ACCOUNT_SETTINGS)
+
+
+def save_account_settings(file_path: str, data: dict) -> bool:
+    if not file_path or not os.path.exists(file_path):
+        return False
+    wb = openpyxl.load_workbook(file_path)
+    ws = wb[ACCOUNT_SETTINGS_SHEET_NAME] if ACCOUNT_SETTINGS_SHEET_NAME in wb.sheetnames else wb.create_sheet(title=ACCOUNT_SETTINGS_SHEET_NAME)
+    _apply_account_settings_sheet_design(ws, data)
+    wb.save(file_path)
+    return True
+
+
+def _read_ai_ng_words_sheet(ws) -> list[dict]:
+    if ws is None:
+        return [dict(item) for item in DEFAULT_AI_NG_WORDS_ROWS]
+    rows: list[dict] = []
+    for r in range(2, max(ws.max_row, 2) + 1):
+        word = str(ws.cell(r, 1).value or "").strip()
+        memo = str(ws.cell(r, 3).value or "").strip()
+        raw_en = ws.cell(r, 2).value
+        if not word:
+            continue
+        rows.append({
+            "word": word,
+            "enabled": _parse_onoff_flag_int(raw_en, 1),
+            "memo": memo,
+        })
+    return rows
+
+
+def _apply_ai_ng_words_sheet_design(ws, rows_data: list[dict] | None = None):
+    """画像2準拠の「AI出力NG語句」シートデザインを適用する"""
+    ws.conditional_formatting._cf_rules.clear()
+    for rng in list(ws.merged_cells.ranges):
+        ws.unmerge_cells(str(rng))
+
+    rows = [dict(r) for r in rows_data] if isinstance(rows_data, list) else [dict(r) for r in DEFAULT_AI_NG_WORDS_ROWS]
+
+    thin_slate = Side(border_style="thin", color="CBD5E1")
+    med_red = Side(border_style="medium", color="7F1D1D")
+    hdr_border = Border(left=thin_slate, right=thin_slate, top=med_red, bottom=med_red)
+    grid_border = Border(left=thin_slate, right=thin_slate, top=thin_slate, bottom=thin_slate)
+
+    fill_red_hdr = PatternFill(start_color="991B1B", end_color="991B1B", fill_type="solid")
+    fill_blue_soft = PatternFill(start_color="EFF6FF", end_color="EFF6FF", fill_type="solid")
+    fill_rose_soft = PatternFill(start_color="FFF1F2", end_color="FFF1F2", fill_type="solid")
+    fill_white = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+    fill_off = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+
+    font_hdr = Font(name="Yu Gothic UI", size=10, bold=True, color="FFFFFF")
+    font_word = Font(name="Yu Gothic UI", size=10, bold=True, color="0F172A")
+    font_onoff = Font(name="Yu Gothic UI", size=10, bold=True, color="0F172A")
+    font_off = Font(name="Yu Gothic UI", size=10, bold=True, color="B91C1C")
+    font_memo = Font(name="Yu Gothic UI", size=9, bold=False, color="334155")
+
+    for c_idx, h_text in enumerate(AI_NG_WORDS_HEADERS, 1):
+        c = ws.cell(1, c_idx, h_text)
+        c.font = font_hdr
+        c.fill = fill_red_hdr
+        c.alignment = Alignment(horizontal="center" if c_idx == 2 else "left", vertical="center", wrap_text=True)
+        c.border = hdr_border
+    ws.row_dimensions[1].height = 30
+
+    total_rows = max(60, len(rows) + 25)
+    for idx in range(total_rows - 1):
+        r = 2 + idx
+        is_even = (r % 2 == 0)
+        row_bg = fill_blue_soft if is_even else fill_white
+        b_bg = fill_rose_soft if is_even else fill_white
+        item = rows[idx] if idx < len(rows) else None
+
+        w_val = str(item.get("word") or "").strip() if item else None
+        en_int = _parse_onoff_flag_int(item.get("enabled", 1), 1) if item else None
+        en_val = ("1=ON" if en_int == 1 else "0=OFF") if item else None
+        m_val = str(item.get("memo") or "").strip() if item else None
+
+        ca = ws.cell(r, 1, w_val)
+        ca.font = font_word
+        ca.fill = row_bg
+        ca.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ca.border = grid_border
+
+        cb = ws.cell(r, 2, en_val)
+        cb.font = font_off if (item and en_int == 0) else font_onoff
+        cb.fill = fill_off if (item and en_int == 0) else b_bg
+        cb.alignment = Alignment(horizontal="right", vertical="center")
+        cb.border = grid_border
+
+        cc = ws.cell(r, 3, m_val)
+        cc.font = font_memo
+        cc.fill = row_bg
+        cc.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        cc.border = grid_border
+
+        ws.row_dimensions[r].height = 24
+
+    try:
+        ws.data_validations.dataValidation.clear()
+        dv = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=True)
+        dv.errorStyle = "information"
+        dv.showErrorMessage = False
+        ws.add_data_validation(dv)
+        dv.add(f"B2:B{total_rows}")
+    except Exception:
+        pass
+
+    ws.conditional_formatting.add(
+        f"B2:B{total_rows}",
+        CellIsRule(operator="equal", formula=['"0=OFF"'], fill=fill_off, font=font_off),
+    )
+
+    ws.column_dimensions["A"].width = 44
+    ws.column_dimensions["B"].width = 24
+    ws.column_dimensions["C"].width = 48
+    ws.freeze_panes = "A2"
+    ws.views.sheetView[0].showGridLines = True
+
+
+def load_ai_ng_words(file_path: str) -> list[dict]:
+    if not file_path or not os.path.exists(file_path):
+        return [dict(item) for item in DEFAULT_AI_NG_WORDS_ROWS]
+    try:
+        wb = openpyxl.load_workbook(file_path, data_only=True)
+        if AI_NG_WORDS_SHEET_NAME in wb.sheetnames:
+            return _read_ai_ng_words_sheet(wb[AI_NG_WORDS_SHEET_NAME])
+    except Exception:
+        pass
+    return [dict(item) for item in DEFAULT_AI_NG_WORDS_ROWS]
+
+
+def save_ai_ng_words(file_path: str, rows_data: list[dict]) -> bool:
+    if not file_path or not os.path.exists(file_path):
+        return False
+    wb = openpyxl.load_workbook(file_path)
+    ws = wb[AI_NG_WORDS_SHEET_NAME] if AI_NG_WORDS_SHEET_NAME in wb.sheetnames else wb.create_sheet(title=AI_NG_WORDS_SHEET_NAME)
+    _apply_ai_ng_words_sheet_design(ws, rows_data)
+    wb.save(file_path)
+    return True
+
+
+def _is_modern_theme_sheet_complete(ws) -> bool:
+    if not _is_theme_settings_row(ws):
+        return False
+    hdrs = [_norm(ws.cell(1, c).value) for c in range(1, min(ws.max_column, 8) + 1)]
+    has_mode = any("モード" in h for h in hdrs)
+    has_active = any(("有効" in h or "状態" in h) for h in hdrs)
+    tbl_r = _find_tweet_header_row(ws)
+    return bool(has_mode and has_active and tbl_r == 4)
+
+
+def _is_modern_ai_sheet_complete(ws) -> bool:
+    if not _is_theme_settings_row(ws):
+        return False
+    hdrs = [_norm(ws.cell(1, c).value) for c in range(1, min(ws.max_column, 8) + 1)]
+    has_active = any(("有効" in h or "状態" in h) for h in hdrs)
+    # 最新のAIポストシートは「リトライ・スキップ行」を別シートへ分離済み（5行目=ガイド、6行目=プロンプト項目ヘッダー）
+    if _has_ai_skip_control_row(ws):
+        return False
+    return bool(has_active and _find_ai_engine_row(ws) is not None and "プロンプト項目" in _norm(ws.cell(6, 1).value))
+
+
+def _split_inline_wait_to_min_max(wait_raw: str) -> tuple[float, float]:
+    s = _norm(wait_raw)
+    if not s:
+        return 0.0, 0.0
+    mult = 1.0
+    if "秒" in s:
+        mult = 1.0 / 60.0
+    elif "時間" in s:
+        mult = 60.0
+    nums = re.findall(r"\d+(?:\.\d+)?", s)
+    if not nums:
+        return 0.0, 0.0
+    v1 = round(float(nums[0]) * mult, 2)
+    v2 = round(float(nums[1]) * mult, 2) if len(nums) >= 2 else v1
+    return min(v1, v2), max(v1, v2)
+
+
 def migrate_workbook_to_themes(file_path: str) -> bool:
     try:
         wb = openpyxl.load_workbook(file_path)
         legacy_settings = _extract_legacy_settings(wb)
+        changed = False
 
-        # 旧シート「日常ツイート」「設定」を削除
+        # 旧シート「日常ツイート」「設定」のみ削除（「自動削除設定」「アカウント設定」「AI出力NG語句」は絶対に削除しない）
         removed_sheets = []
         for legacy_name in ("日常ツイート", "設定"):
             if legacy_name in wb.sheetnames:
                 wb.remove(wb[legacy_name])
                 removed_sheets.append(legacy_name)
+                changed = True
 
-        # もし全てのシートが消えた場合はデフォルト「テーマ1」を作成
-        if not wb.sheetnames:
+        # もしテーマ系シートが1つも無い場合はデフォルト「テーマ1」を作成
+        content_sheets = [s for s in wb.sheetnames if _norm(s) not in LEGACY_IGNORED_SHEETS]
+        if not content_sheets:
             wb.create_sheet(title="テーマ1")
+            changed = True
 
-        # 残ったすべてのシート（固定テーマ / AIポスト）をそれぞれ最適書式に統一
+        migrated_ai_skip_seed: dict = {}
+        migrated_inline_ng_words: list[str] = []
+
+        # 既存の最新フォーマットシートはそのまま保護し、古いシートや欠損シートだけ安全に補完する
         processed_themes = []
         has_ai_sheet = False
         for s_name in list(wb.sheetnames):
+            if _norm(s_name) in LEGACY_IGNORED_SHEETS:
+                continue
             ws = wb[s_name]
             if _is_ai_sheet(ws, s_name):
                 has_ai_sheet = True
+                if _is_modern_ai_sheet_complete(ws):
+                    processed_themes.append(f"{s_name}[AI:保持]")
+                    continue
+                had_inline_skip = _has_ai_skip_control_row(ws)
                 ai_settings, prompts = _read_ai_sheet_data(ws, legacy_settings)
+                if had_inline_skip:
+                    migrated_ai_skip_seed["ai_same_retry_enabled"] = 0 if str(ai_settings.get("ai_same_retry_enabled", "1")).strip() == "0" else 1
+                    try:
+                        migrated_ai_skip_seed["ai_same_retry_count"] = max(1, min(10, int(float(ai_settings.get("ai_same_retry_count") or 3))))
+                    except Exception:
+                        migrated_ai_skip_seed["ai_same_retry_count"] = 3
+                    mn_w, mx_w = _split_inline_wait_to_min_max(ai_settings.get("ai_skip_wait_range", ""))
+                    migrated_ai_skip_seed["ai_skip_wait_min"] = mn_w
+                    migrated_ai_skip_seed["ai_skip_wait_max"] = mx_w
+                    migrated_ai_skip_seed["ai_skip_db_enabled"] = 0 if str(ai_settings.get("ai_skip_db_enabled", "0")).strip() == "0" else 1
+                    raw_inline_ng = str(ai_settings.get("ai_ng_words") or "").strip()
+                    if raw_inline_ng:
+                        for tok in re.split(r"[,、\n]+", raw_inline_ng):
+                            t = tok.strip()
+                            if t and t not in migrated_inline_ng_words:
+                                migrated_inline_ng_words.append(t)
                 _apply_ai_sheet_design(ws, ai_settings, prompts)
+                changed = True
                 processed_themes.append(f"{s_name}[AI:{len(prompts)}件]")
             else:
+                if _is_modern_theme_sheet_complete(ws):
+                    processed_themes.append(f"{s_name}[保持]")
+                    continue
                 settings, tweets = _read_existing_sheet_data(ws, legacy_settings)
                 _apply_theme_sheet_design(ws, settings, tweets)
+                changed = True
                 processed_themes.append(f"{s_name}({len(tweets)}件)")
 
         # AIポストシートがまだ無ければ、デフォルトシート（初期値: 無効）を自動追加
@@ -1221,6 +2149,7 @@ def migrate_workbook_to_themes(file_path: str) -> bool:
                 "time_range": "0:00-0:00",
                 "weekdays": "毎日",
                 "interval": "120~360分",
+                "mode": "1: ランダム",
                 "active": "無効",
                 "memo": DEFAULT_AI_MEMO,
                 "ai_engine": "duckai",
@@ -1228,16 +2157,74 @@ def migrate_workbook_to_themes(file_path: str) -> bool:
                 "ai_fallback": "",
                 "ai_window_link": "1",
                 "ai_api_or_url": "",
+                "ai_hashtags": "",
             }
             sample_prompts = [
                 {"no": 1, "text": "読者の共感を呼ぶ自然なXポストを1件作成してください。", "post_time": "", "image": "", "status": "有効", "posted_at": ""},
             ]
             _apply_ai_sheet_design(ws_ai, default_ai_st, sample_prompts)
+            changed = True
             processed_themes.append(f"{ai_title}[AI:新規追加]")
 
-        wb.save(file_path)
-        rem_info = f" / 削除シート: {', '.join(removed_sheets)}" if removed_sheets else ""
-        print(f"✅ テーマ最適化完了: {os.path.basename(file_path)} [{', '.join(processed_themes)}{rem_info}]")
+        # アカウント設定シート（検知・ログアウト対策 ＋ AI生成・スキップ時動作設定）が無ければ追加、または旧シートの不足セクションを補完
+        if ACCOUNT_SETTINGS_SHEET_NAME not in wb.sheetnames:
+            ws_acc = wb.create_sheet(title=ACCOUNT_SETTINGS_SHEET_NAME)
+            acc_cfg = dict(DEFAULT_ACCOUNT_SETTINGS)
+            acc_cfg.update(migrated_ai_skip_seed)
+            _apply_account_settings_sheet_design(ws_acc, acc_cfg)
+            changed = True
+            processed_themes.append(f"{ACCOUNT_SETTINGS_SHEET_NAME}[新規追加]")
+        else:
+            ws_acc = wb[ACCOUNT_SETTINGS_SHEET_NAME]
+            has_skip_sec = any(
+                "スキップ" in _norm(ws_acc.cell(rr, 1).value) or "同一AI再試行" in _norm(ws_acc.cell(rr, 1).value)
+                for rr in range(1, min(ws_acc.max_row, 30) + 1)
+            )
+            if not has_skip_sec:
+                acc_cfg = _read_account_settings_sheet(ws_acc)
+                acc_cfg.update(migrated_ai_skip_seed)
+                _apply_account_settings_sheet_design(ws_acc, acc_cfg)
+                changed = True
+                processed_themes.append(f"{ACCOUNT_SETTINGS_SHEET_NAME}[スキップ欄追加]")
+
+        # AI出力NG語句シートが無ければ画像準拠の初期設定で自動追加
+        if AI_NG_WORDS_SHEET_NAME not in wb.sheetnames:
+            ws_ng = wb.create_sheet(title=AI_NG_WORDS_SHEET_NAME)
+            ng_rows = [dict(r) for r in DEFAULT_AI_NG_WORDS_ROWS]
+            existing_words = {r["word"] for r in ng_rows}
+            for w_tok in migrated_inline_ng_words:
+                if w_tok not in existing_words:
+                    ng_rows.append({"word": w_tok, "enabled": 1, "memo": "旧AIポストシートから移行"})
+                    existing_words.add(w_tok)
+            _apply_ai_ng_words_sheet_design(ws_ng, ng_rows)
+            changed = True
+            processed_themes.append(f"{AI_NG_WORDS_SHEET_NAME}[新規追加]")
+        elif migrated_inline_ng_words:
+            ws_ng = wb[AI_NG_WORDS_SHEET_NAME]
+            cur_ng_rows = _read_ai_ng_words_sheet(ws_ng)
+            existing_words = {r["word"] for r in cur_ng_rows}
+            added_ng = False
+            for w_tok in migrated_inline_ng_words:
+                if w_tok not in existing_words:
+                    cur_ng_rows.append({"word": w_tok, "enabled": 1, "memo": "旧AIポストシートから移行"})
+                    existing_words.add(w_tok)
+                    added_ng = True
+            if added_ng:
+                _apply_ai_ng_words_sheet_design(ws_ng, cur_ng_rows)
+                changed = True
+                processed_themes.append(f"{AI_NG_WORDS_SHEET_NAME}[語句移行]")
+
+        # 自動削除設定シートがまだ無ければ画像準拠の初期設定で自動追加
+        if AUTO_DELETE_SHEET_NAME not in wb.sheetnames:
+            ws_del = wb.create_sheet(title=AUTO_DELETE_SHEET_NAME)
+            _apply_auto_delete_sheet_design(ws_del, DEFAULT_AUTO_DELETE_ROWS)
+            changed = True
+            processed_themes.append(f"{AUTO_DELETE_SHEET_NAME}[新規追加]")
+
+        if changed:
+            wb.save(file_path)
+            rem_info = f" / 削除シート: {', '.join(removed_sheets)}" if removed_sheets else ""
+            print(f"✅ テーマ最適化完了: {os.path.basename(file_path)} [{', '.join(processed_themes)}{rem_info}]")
         return True
     except Exception as e:
         print(f"⚠️ Excel更新エラー ({os.path.basename(file_path)}): {e}")
