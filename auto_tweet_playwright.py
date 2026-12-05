@@ -597,23 +597,63 @@ def human_mouse_move(page, target_x=None, target_y=None):
 
 
 def human_typing(page, text):
-    """React/Draft.js エディタへ高速かつ確実に本文を入力する"""
+    """React/Draft.js エディタへコピペではなく人間がキーボードで入力するように1文字ずつ自然な揺らぎで打ち込む"""
     if not text:
         return
-    try:
-        lines = text.split("\n")
-        for idx, line in enumerate(lines):
-            if line:
-                page.keyboard.insert_text(line)
-            if idx < len(lines) - 1:
-                page.keyboard.press("Enter")
-        time.sleep(0.05)
-    except Exception:
-        for char in text:
+    clean_text = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    total_len = len(clean_text)
+    # 長文でもタイムアウトしない範囲で、人間らしいタイピング速度に調整
+    if total_len <= 100:
+        min_gap, max_gap = 0.045, 0.095
+    elif total_len <= 180:
+        min_gap, max_gap = 0.032, 0.072
+    else:
+        min_gap, max_gap = 0.022, 0.052
+
+    for ch in clean_text:
+        if is_stop_requested():
+            return
+        if ch == "\n":
+            time.sleep(random.uniform(0.10, 0.24))
             try:
-                page.keyboard.type(char, delay=4)
+                page.keyboard.press("Enter")
             except Exception:
                 pass
+            time.sleep(random.uniform(0.16, 0.38))
+            continue
+
+        # サロゲートペア領域の絵文字等のみ1文字単位でinsert_text、それ以外はkeystrokeイベントで打鍵
+        if ord(ch) > 0xFFFF:
+            time.sleep(random.uniform(0.06, 0.16))
+            try:
+                page.keyboard.insert_text(ch)
+            except Exception:
+                pass
+            time.sleep(random.uniform(0.05, 0.14))
+            continue
+
+        hold_ms = random.randint(15, 42)
+        try:
+            page.keyboard.type(ch, delay=hold_ms)
+        except Exception:
+            try:
+                page.keyboard.insert_text(ch)
+            except Exception:
+                pass
+
+        gap = random.uniform(min_gap, max_gap)
+        if ch in "。！？.!?":
+            gap += random.uniform(0.12, 0.30)
+        elif ch in "、,・…：:":
+            gap += random.uniform(0.05, 0.14)
+        elif ch == " " or ch == "　":
+            gap += random.uniform(0.02, 0.08)
+        elif random.random() < 0.045:
+            # たまに指を止めて考えるような自然な間
+            gap += random.uniform(0.08, 0.22)
+        time.sleep(gap)
+
+    time.sleep(random.uniform(0.20, 0.45))
 
 
 def resolve_image_path(raw_path, handle=""):
@@ -1676,25 +1716,35 @@ def execute_single_post_attempt(page, text_to_send, image_path, account_name: st
         if is_stop_requested():
             return "aborted"
 
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
         box = editor.bounding_box()
         if box:
+            page.mouse.move(
+                box["x"] + box["width"] * random.uniform(0.35, 0.65),
+                box["y"] + box["height"] * random.uniform(0.35, 0.65),
+                steps=random.randint(4, 8),
+            )
+            time.sleep(random.uniform(0.08, 0.18))
             page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
         else:
             editor.click()
 
-        time.sleep(0.15)
+        time.sleep(random.uniform(0.25, 0.55))
         human_typing(page, text_to_send)
-        time.sleep(0.15)
+        time.sleep(random.uniform(0.35, 0.75))
         try:
             expected_compact = re.sub(r"\s+", "", text_to_send or "")
             actual_compact = re.sub(r"\s+", "", editor.inner_text() or "")
             if expected_compact and len(actual_compact) < int(len(expected_compact) * 0.85):
-                logger.warning(f"⚠️ 入力欄の文字欠け検知 ({len(actual_compact)}/{len(expected_compact)}文字) -> 再入力します。")
+                logger.warning(f"⚠️ 入力欄の文字欠け検知 ({len(actual_compact)}/{len(expected_compact)}文字) -> 人間入力で再入力します。")
                 page.keyboard.press("Control+a")
                 page.keyboard.press("Backspace")
-                time.sleep(0.08)
-                page.keyboard.type(text_to_send, delay=3)
-                time.sleep(0.15)
+                time.sleep(0.18)
+                human_typing(page, text_to_send)
+                time.sleep(0.25)
         except Exception:
             pass
 
@@ -2433,6 +2483,8 @@ class _CdpContextProxy:
 
 
 _STARTUP_WARMED_ACCOUNTS: set[str] = set()
+_WARMED_CONTEXT_IDS: set[int] = set()
+_RECENTLY_REBOUND_DIRS: set[str] = set()
 
 
 def _is_pid_running_local(pid: int) -> bool:
@@ -2552,41 +2604,109 @@ def _apply_stealth_context_init(ctx, stealth_env: bool = True) -> None:
         pass
 
 
-def perform_startup_warmup(page, clean_id: str, session_dir: str, enabled: bool = True) -> None:
+def perform_startup_warmup(page, clean_id: str, session_dir: str, enabled: bool = True, force: bool = False) -> None:
     """
-    「起動時ウォームアップ」: 起動/切替直後にホームタイムラインを人間らしく閲覧・スクロールする。
-    通常約5〜8秒、移行ZIP再バインド直後は約10〜13秒実施する。
+    「起動時ウォームアップ」: アプリ（ブラウザ）起動・Xウィンドウ起動/アカウント切替直後に
+    ホームタイムラインを実際に表示・読み込み待ちした上で人間のように閲覧・スクロールする。
+    通常約5〜8秒、別PC移行ZIP再バインド直後は約10〜15秒実施する。
     """
     if not enabled or page is None or is_stop_requested():
         return
+
+    ctx_obj = getattr(page, "context", None)
+    ctx_id = id(ctx_obj) if ctx_obj is not None else None
+    if not force and ctx_id is not None and ctx_id in _WARMED_CONTEXT_IDS:
+        return
+
+    norm_sdir = os.path.abspath(session_dir) if session_dir else ""
     need_rebind = False
-    if HAS_PORTABILITY and hasattr(account_portability, "should_rebind_profile"):
+    if norm_sdir and norm_sdir in _RECENTLY_REBOUND_DIRS:
+        need_rebind = True
+        _RECENTLY_REBOUND_DIRS.discard(norm_sdir)
+    if not need_rebind and HAS_PORTABILITY and hasattr(account_portability, "should_rebind_profile"):
         try:
             need_rebind, _ = account_portability.should_rebind_profile(session_dir)
         except Exception:
             need_rebind = False
-    if clean_id in _STARTUP_WARMED_ACCOUNTS and not need_rebind:
-        return
 
-    dur = random.uniform(10.0, 13.0) if need_rebind else random.uniform(5.0, 8.0)
-    logger.info(f"🔥 [{clean_id}] 起動時ウォームアップを実行中（約{dur:.1f}秒）...")
+    dur = random.uniform(10.0, 15.0) if need_rebind else random.uniform(5.0, 8.0)
+    logger.info(
+        f"🔥 [{clean_id}] 起動時ウォームアップを開始します（ホームタイムライン閲覧・約{dur:.1f}秒"
+        f"{' / 移行直後長めモード' if need_rebind else ''}）..."
+    )
     try:
-        cur_url = str(getattr(page, "url", "") or "")
-        if "x.com" not in cur_url and "twitter.com" not in cur_url:
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+
+        cur_url = str(getattr(page, "url", "") or "").lower()
+        if "x.com/home" not in cur_url:
             page.goto("https://x.com/home", timeout=25000, wait_until="domcontentloaded")
-        end_at = time.time() + dur
-        while time.time() < end_at:
+
+        # タイムラインの投稿要素が描画されるまで少し待機（未描画の空画面で空スクロールしないため）
+        wait_tl_deadline = time.time() + 8.0
+        while time.time() < wait_tl_deadline:
             if is_stop_requested():
                 return
             try:
-                page.mouse.wheel(0, random.randint(220, 520))
+                now_url = str(getattr(page, "url", "") or "").lower()
+                if "/i/flow/login" in now_url or "/login" in now_url or "/account/access" in now_url:
+                    logger.info(f"ℹ️ [{clean_id}] ログイン/確認画面のためウォームアップ閲覧を切り上げます。")
+                    return
+                if hasattr(page, "locator"):
+                    tl = page.locator('article[data-testid="tweet"], [data-testid="primaryColumn"]').first
+                    if tl.count() > 0 and tl.is_visible(timeout=250):
+                        break
             except Exception:
                 pass
-            if interruptible_sleep(min(random.uniform(1.4, 2.5), max(0.3, end_at - time.time()))):
+            if interruptible_sleep(0.35):
                 return
+
+        # タイムライン内にカーソルを自然に置いてスクロール
+        try:
+            page.mouse.move(random.randint(360, 620), random.randint(250, 480), steps=random.randint(3, 6))
+        except Exception:
+            pass
+
+        started_at = time.time()
+        end_at = started_at + dur
+        while time.time() < end_at:
+            if is_stop_requested():
+                return
+            rem = end_at - time.time()
+            if rem <= 0.15:
+                break
+            # 85%下スクロール、15%少し戻す（人間が投稿を読み返す動き）
+            step_y = random.randint(240, 560) if random.random() < 0.85 else -random.randint(120, 240)
+            prev_y = None
+            try:
+                if hasattr(page, "evaluate"):
+                    prev_y = page.evaluate("() => window.scrollY || 0")
+            except Exception:
+                prev_y = None
+            try:
+                page.mouse.wheel(0, step_y)
+            except Exception:
+                pass
+            # wheel がReactスクロールコンテナに届かない場合の保険
+            try:
+                if prev_y is not None and hasattr(page, "evaluate"):
+                    cur_y = page.evaluate("() => window.scrollY || 0")
+                    if cur_y == prev_y:
+                        page.evaluate("(dy) => window.scrollBy({ top: dy, behavior: 'smooth' })", step_y)
+            except Exception:
+                pass
+
+            if interruptible_sleep(min(random.uniform(1.3, 2.3), max(0.25, end_at - time.time()))):
+                return
+
+        if ctx_id is not None:
+            _WARMED_CONTEXT_IDS.add(ctx_id)
         _STARTUP_WARMED_ACCOUNTS.add(clean_id)
+        logger.info(f"✅ [{clean_id}] 起動時ウォームアップ完了（{time.time() - started_at:.1f}秒閲覧）")
     except Exception as warm_err:
-        logger.debug(f"[{clean_id}] 起動時ウォームアップスキップ: {warm_err}")
+        logger.warning(f"⚠️ [{clean_id}] 起動時ウォームアップ中に例外が発生したため継続します: {warm_err}")
 
 
 def perform_idle_warmup_wait(page, wait_seconds: float, enabled: bool = True, handle: str = "") -> bool:
@@ -2724,7 +2844,9 @@ def launch_browser_safely(p, session_dir, show_browser: bool = True, stealth_env
                 )
                 if HAS_PORTABILITY:
                     try:
-                        account_portability.complete_profile_rebind_if_needed(ctx, session_dir, logger=logger)
+                        was_reb, _ = account_portability.complete_profile_rebind_if_needed(ctx, session_dir, logger=logger)
+                        if was_reb and session_dir:
+                            _RECENTLY_REBOUND_DIRS.add(os.path.abspath(session_dir))
                     except Exception as reb_err:
                         logger.warning(f"⚠️ [DPAPI再バインド警告] {reb_err}")
                 return ctx
@@ -2742,7 +2864,9 @@ def launch_browser_safely(p, session_dir, show_browser: bool = True, stealth_env
     ctx = _launch_browser_via_cdp_fallback(p, session_dir, stealth_env=stealth_env)
     if HAS_PORTABILITY:
         try:
-            account_portability.complete_profile_rebind_if_needed(ctx, session_dir, logger=logger)
+            was_reb, _ = account_portability.complete_profile_rebind_if_needed(ctx, session_dir, logger=logger)
+            if was_reb and session_dir:
+                _RECENTLY_REBOUND_DIRS.add(os.path.abspath(session_dir))
         except Exception as reb_err:
             logger.warning(f"⚠️ [DPAPI再バインド警告] {reb_err}")
     return ctx
