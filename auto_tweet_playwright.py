@@ -36,6 +36,7 @@ import json
 import shutil
 import socket
 import random
+import weakref
 import logging
 import asyncio
 import tempfile
@@ -901,9 +902,9 @@ def load_account_runtime_settings(excel_path: str) -> tuple[dict, bool]:
             s = normalize_text(val).lower()
             if not s:
                 return fallback
-            if s.startswith("0") or s in ("off", "false", "無効", "no", "しない"):
+            if s.startswith("0") or s in ("off", "false", "無効", "no", "しない") or ("off" in s and "on" not in s):
                 return 0
-            if s.startswith("1") or s in ("on", "true", "有効", "yes", "する"):
+            if s.startswith("1") or s in ("on", "true", "有効", "yes", "する") or "有効" in s:
                 return 1
             return fallback
 
@@ -1740,6 +1741,11 @@ def execute_single_post_attempt(page, text_to_send, image_path, account_name: st
             actual_compact = re.sub(r"\s+", "", editor.inner_text() or "")
             if expected_compact and len(actual_compact) < int(len(expected_compact) * 0.85):
                 logger.warning(f"⚠️ 入力欄の文字欠け検知 ({len(actual_compact)}/{len(expected_compact)}文字) -> 人間入力で再入力します。")
+                try:
+                    editor.click()
+                except Exception:
+                    pass
+                time.sleep(0.10)
                 page.keyboard.press("Control+a")
                 page.keyboard.press("Backspace")
                 time.sleep(0.18)
@@ -2314,6 +2320,13 @@ def process_due_auto_deletions(playwright_instance, acc: dict) -> bool:
         if acc.get("auth_token"):
             context.add_cookies([{"name": "auth_token", "value": acc["auth_token"], "domain": ".x.com", "path": "/"}])
 
+        perform_startup_warmup(
+            page,
+            clean_id,
+            session_dir,
+            enabled=bool(acc_rt_del.get("startup_warmup", 1)),
+        )
+
         for entry in batch:
             if is_stop_requested():
                 break
@@ -2483,8 +2496,36 @@ class _CdpContextProxy:
 
 
 _STARTUP_WARMED_ACCOUNTS: set[str] = set()
-_WARMED_CONTEXT_IDS: set[int] = set()
+_WARMED_CONTEXTS: "weakref.WeakSet[object]" = weakref.WeakSet()
 _RECENTLY_REBOUND_DIRS: set[str] = set()
+
+
+def _is_context_warmed(ctx_obj, page_obj) -> bool:
+    for target in (ctx_obj, page_obj):
+        if target is None:
+            continue
+        if getattr(target, "_xbot_startup_warmed", False):
+            return True
+        try:
+            if target in _WARMED_CONTEXTS:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _mark_context_warmed(ctx_obj, page_obj) -> None:
+    target = ctx_obj if ctx_obj is not None else page_obj
+    if target is None:
+        return
+    try:
+        setattr(target, "_xbot_startup_warmed", True)
+    except Exception:
+        pass
+    try:
+        _WARMED_CONTEXTS.add(target)
+    except Exception:
+        pass
 
 
 def _is_pid_running_local(pid: int) -> bool:
@@ -2614,8 +2655,7 @@ def perform_startup_warmup(page, clean_id: str, session_dir: str, enabled: bool 
         return
 
     ctx_obj = getattr(page, "context", None)
-    ctx_id = id(ctx_obj) if ctx_obj is not None else None
-    if not force and ctx_id is not None and ctx_id in _WARMED_CONTEXT_IDS:
+    if not force and _is_context_warmed(ctx_obj, page):
         return
 
     norm_sdir = os.path.abspath(session_dir) if session_dir else ""
@@ -2644,8 +2684,9 @@ def perform_startup_warmup(page, clean_id: str, session_dir: str, enabled: bool 
         if "x.com/home" not in cur_url:
             page.goto("https://x.com/home", timeout=25000, wait_until="domcontentloaded")
 
-        # タイムラインの投稿要素が描画されるまで少し待機（未描画の空画面で空スクロールしないため）
-        wait_tl_deadline = time.time() + 8.0
+        # タイムラインの投稿カードが実際に描画されるまで最大8秒待機（空の状態で空スクロールしないため）
+        wait_start = time.time()
+        wait_tl_deadline = wait_start + 8.0
         while time.time() < wait_tl_deadline:
             if is_stop_requested():
                 return
@@ -2654,10 +2695,18 @@ def perform_startup_warmup(page, clean_id: str, session_dir: str, enabled: bool 
                 if "/i/flow/login" in now_url or "/login" in now_url or "/account/access" in now_url:
                     logger.info(f"ℹ️ [{clean_id}] ログイン/確認画面のためウォームアップ閲覧を切り上げます。")
                     return
+                if check_suspension_or_lock(page):
+                    logger.info(f"ℹ️ [{clean_id}] アカウント確認画面のためウォームアップ閲覧を切り上げます。")
+                    return
                 if hasattr(page, "locator"):
-                    tl = page.locator('article[data-testid="tweet"], [data-testid="primaryColumn"]').first
-                    if tl.count() > 0 and tl.is_visible(timeout=250):
+                    tweet_loc = page.locator('article[data-testid="tweet"]').first
+                    if tweet_loc.count() > 0 and tweet_loc.is_visible(timeout=250):
                         break
+                    # 4秒経過後はカラム＋スクロール可能領域があれば閲覧開始可とする
+                    if (time.time() - wait_start) >= 4.0:
+                        col_loc = page.locator('[data-testid="primaryColumn"]').first
+                        if col_loc.count() > 0 and col_loc.is_visible(timeout=250):
+                            break
             except Exception:
                 pass
             if interruptible_sleep(0.35):
@@ -2665,7 +2714,7 @@ def perform_startup_warmup(page, clean_id: str, session_dir: str, enabled: bool 
 
         # タイムライン内にカーソルを自然に置いてスクロール
         try:
-            page.mouse.move(random.randint(360, 620), random.randint(250, 480), steps=random.randint(3, 6))
+            page.mouse.move(random.randint(360, 620), random.randint(250, 480), steps=random.randint(4, 7))
         except Exception:
             pass
 
@@ -2685,10 +2734,18 @@ def perform_startup_warmup(page, clean_id: str, session_dir: str, enabled: bool 
                     prev_y = page.evaluate("() => window.scrollY || 0")
             except Exception:
                 prev_y = None
-            try:
-                page.mouse.wheel(0, step_y)
-            except Exception:
-                pass
+            # 一気に飛ばさず数回に分けて滑らかにホイール操作
+            ticks = random.randint(3, 5)
+            chunk = int(step_y / ticks) or (40 if step_y > 0 else -40)
+            for ti in range(ticks):
+                if is_stop_requested():
+                    return
+                cur_chunk = step_y - chunk * (ticks - 1) if ti == ticks - 1 else chunk
+                try:
+                    page.mouse.wheel(0, cur_chunk)
+                except Exception:
+                    pass
+                time.sleep(random.uniform(0.035, 0.075))
             # wheel がReactスクロールコンテナに届かない場合の保険
             try:
                 if prev_y is not None and hasattr(page, "evaluate"):
@@ -2698,11 +2755,10 @@ def perform_startup_warmup(page, clean_id: str, session_dir: str, enabled: bool 
             except Exception:
                 pass
 
-            if interruptible_sleep(min(random.uniform(1.3, 2.3), max(0.25, end_at - time.time()))):
+            if interruptible_sleep(min(random.uniform(1.1, 2.1), max(0.25, end_at - time.time()))):
                 return
 
-        if ctx_id is not None:
-            _WARMED_CONTEXT_IDS.add(ctx_id)
+        _mark_context_warmed(ctx_obj, page)
         _STARTUP_WARMED_ACCOUNTS.add(clean_id)
         logger.info(f"✅ [{clean_id}] 起動時ウォームアップ完了（{time.time() - started_at:.1f}秒閲覧）")
     except Exception as warm_err:
